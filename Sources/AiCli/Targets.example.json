@@ -1,0 +1,5 @@
+[
+  { "Name": "PC", "Kind": "Local" },
+  { "Name": "WSL", "Kind": "WSL" },
+  { "Name": "Server", "Kind": "SSH", "Host": "example.agent", "User": "agent" }
+]

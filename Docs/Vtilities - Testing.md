@@ -1,0 +1,33 @@
+# Vtilities testing
+
+## Run the tests
+
+Use PowerShell 7 with PSResourceGet, FFmpeg and ffprobe on PATH.
+Use Python 3.11 or later for the TOML tests.
+
+```powershell
+./Tests/Run.ps1
+python -m unittest discover -s Tests -p '*_test.py'
+```
+
+The runner downloads Pester and PSScriptAnalyzer from the PowerShell Gallery into `.local/Modules` on first use.
+It runs the analyzer before Pester. To investigate a client issue, run the focused tests.
+
+```powershell
+./Tests/Run.ps1 -TestPath ./Tests/Worker.Tests.ps1 -SkipAnalysis
+```
+
+Tests use temporary files, fake clients and generated video.
+The Linux transport test drops a reply after an update. It verifies that the next request only reads the version.
+Do not use a real host or an account token in a test.
+
+## Required checks
+
+| Job | Scope |
+| --- | --- |
+| Windows | PowerShell, Python, FFmpeg and Windows paths |
+| Linux | PowerShell, Python, FFmpeg and the Bash session |
+| Quality | Markdown, ShellCheck, Ruff and a scan of Git history for secrets |
+
+The [workflow](../.github/workflows/CI.yml) lists the exact commands.
+For each new test, name the bug that makes it fail. Test the behavior with a small incorrect change in a disposable copy.

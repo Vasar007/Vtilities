@@ -1,0 +1,207 @@
+BeforeAll {
+    $script:worker = Join-Path $PSScriptRoot '../Sources/AiCli/Worker.ps1'
+    function New-TestClient {
+        param([string]$Name)
+        if ($IsWindows) {
+            Set-Content -LiteralPath "$bin/$Name.ps1" -Value @'
+$name = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
+$state = "$PSScriptRoot/$name.state"
+if (Test-Path "$PSScriptRoot/$name.slow") { Start-Sleep 30 }
+$version = if (Test-Path $state) { Get-Content $state } else { '1.0.0' }
+if ($args[0] -eq 'update') {
+    if ($env:OS -ne 'Windows_NT') { exit 91 }
+    Add-Content "$PSScriptRoot/$name.calls" 'update'
+    if (Test-Path "$PSScriptRoot/$name.fail") {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        [Console]::Error.WriteLine("`e[31mDownload$([char]127)$([char]132) failed.`e[0m")
+        exit 7
+    }
+    'Connecting to 10.0.0.1'
+    if ($name -eq 'codex') { '==> Updating Codex CLI from 1.0.0 to 1.0.1' }
+    if ($name -eq 'codex') { [Console]::Error.WriteLine('==> Resolved version: 1.0.1') }
+    else { 'Updating from 1.0.0 to 1.0.1' }
+    Set-Content $state '1.0.1'
+} elseif ($name -eq 'codex') { "codex-cli $version" }
+else { "$version (Claude Code)" }
+'@
+        } else {
+            $file = "$bin/$Name"
+            $script = @'
+#!/usr/bin/env bash
+version=1.0.0
+if [[ -f $0.slow ]]; then sleep 30; fi
+if [[ -f $0.state ]]; then read -r version <"$0.state"; fi
+if [[ $1 == update ]]; then
+    echo update >>"$0.calls"
+    if flock -n "$HOME" true; then echo 'The lock was free.'; exit 90; fi
+    if [[ -f $0.fail ]]; then printf '\033[31mDownload\177\302\204 failed.\033[0m\n' >&2; exit 7; fi
+    echo 'Connecting to 10.0.0.1'
+    [[ -f $0.keep ]] && exit 0
+    if [[ $0 == */codex ]]; then echo '==> Updating Codex CLI from 1.0.0 to 1.0.1'; fi
+    if [[ $0 == */codex ]]; then echo '==> Resolved version: 1.0.1' >&2
+    else echo 'Updating from 1.0.0 to 1.0.1'; fi
+    echo 1.0.1 >"$0.state"
+elif [[ $0 == */codex ]]; then echo "codex-cli $version"
+else echo "$version (Claude Code)"; fi
+'@
+            Set-Content -LiteralPath $file -Value $script.Replace("`r",'')
+            chmod +x $file
+        }
+    }
+}
+
+Describe 'Client execution' {
+    BeforeEach {
+        $testRoot = Join-Path $TestDrive "native clients $([guid]::NewGuid())"
+        $bin = Join-Path $testRoot '.local/bin'
+        $null = New-Item -ItemType Directory -Force -Path $bin
+        $script:site = [pscustomobject]@{ Name='Test'; Kind='Local'; BinDirectory=$bin }
+        if (!$IsWindows) {
+            $script:previousHome = $env:HOME
+            $script:previousPath = $env:PATH
+            $env:HOME = $testRoot
+            $env:PATH = "$($testRoot):/usr/bin:/bin"
+        }
+    }
+
+    AfterEach {
+        if (!$IsWindows) {
+            $env:PATH = $previousPath
+            $env:HOME = $previousHome
+        }
+    }
+
+    It 'supplies the Windows installer with the OS in a restricted environment' -Skip:(!$IsWindows) {
+        New-TestClient codex
+        $previousOS = $env:OS
+        try {
+            $env:OS = $null
+            $events = @(& $worker -Site $site -Tool codex -Action Update)
+            $events[-1].Status | Should -Be 'Updated'
+            $env:OS | Should -BeNullOrEmpty
+        } finally { $env:OS = $previousOS }
+    }
+
+    It 'reports both target versions during updates and verifies both installed versions' {
+        New-TestClient claude
+        New-TestClient codex
+        $events = @(& $worker -Site $site -Action Update)
+        foreach ($client in 'claude','codex') {
+            $rows = @($events | Where-Object Tool -EQ $client)
+            $rows[-1].Status | Should -Be 'Updated'
+            $rows[-1].Version | Should -Be '1.0.1'
+            $rows[-1].Before | Should -Be '1.0.0'
+            $candidate = @($rows | Where-Object { $_.Status -eq 'Updating' -and $_.Version -eq '1.0.1' })
+            $candidate.Count | Should -Be 1
+            @($rows | Where-Object Version -Like '10.*').Count | Should -Be 0
+            @(Get-Content "$bin/$client.calls").Count | Should -Be 1
+        }
+        if (!$IsWindows) {
+            flock -n $testRoot true
+            $LASTEXITCODE | Should -Be 0
+        }
+    }
+
+    It 'keeps the other client result after a nonzero exit and detects no change' {
+        New-TestClient claude
+        New-TestClient codex
+        Set-Content "$bin/claude.fail" 'fail'
+        Set-Content "$bin/codex.state" '1.0.1'
+        $events = @(& $worker -Site $site -Action Update)
+        ($events | Where-Object Status -EQ Failed).Message | Should -Be 'The update command exited with code 7. Download failed.'
+        $events[-1].Status | Should -Be 'Unchanged'
+    }
+
+    It 'times out an unresponsive version command without starting an update' {
+        New-TestClient codex
+        Set-Content "$bin/codex.slow" 'slow'
+        $events = @(& $worker -Site $site -Tool codex -Action Update -TimeoutSeconds 1)
+        $events[-1].Status | Should -Be 'Failed'
+        $events[-1].Message | Should -Match 'timed out'
+        "$bin/codex.calls" | Should -Not -Exist
+    }
+
+    It 'does not download an absent client or overwrite a second native copy' -Skip:$IsWindows {
+        Set-Content "$testRoot/curl" "#!/bin/sh`ntouch '$testRoot/downloaded'`nexit 1"
+        chmod +x "$testRoot/curl"
+        $events = @(& $worker -Site $site -Action Update -Tool codex)
+        $events[-1].Status | Should -Be 'Missing'
+        Set-Content "$testRoot/codex" "#!/bin/sh`nexit 1"
+        chmod +x "$testRoot/codex"
+        $events = @(& $worker -Site $site -Action Update -Tool codex -InstallMissingCodex)
+        $events[-1].Status | Should -Be 'Failed'
+        $events[-1].Message | Should -Match 'Another copy exists on PATH'
+        "$testRoot/downloaded" | Should -Not -Exist
+    }
+
+    It 'does not update a client during a read or a request to install missing clients' {
+        New-TestClient codex
+        foreach ($action in 'Version','Install') {
+            $events = @(& $worker -Site $site -Action $action -Tool codex -InstallMissingCodex)
+            $events[-1].Status | Should -Be 'OK'
+        }
+        "$bin/codex.calls" | Should -Not -Exist
+    }
+
+    It 'refuses SSH options in the host field' {
+        $unsafe = [pscustomobject]@{ Name='Invalid'; Kind='SSH'; Host='-V' }
+        $events = @(& $worker -Site $unsafe -Action Update -Tool claude)
+        $events[-1].Status | Should -Be 'Failed'
+        $events[-1].Message | Should -Match 'Invalid SSH alias'
+    }
+
+    It 'rejects a user who bypasses the remote account check' {
+        $unsafe = [pscustomobject]@{ Name='Invalid'; Kind='SSH'; Host='test.invalid'; User='-' }
+        $events = @(& $worker -Site $unsafe -Action Version -Tool claude)
+        $events[-1].Status | Should -Be 'Failed'
+        $events[-1].Message | Should -Match 'Invalid user name'
+    }
+
+    Context 'SSH transport' -Skip:$IsWindows {
+        BeforeEach {
+            $ssh = @'
+#!/usr/bin/env bash
+cd "$HOME" || exit 1
+echo connect >>connections
+if [[ -f drop ]]; then
+    rm drop
+    # Forward the first reply. Drop the second after the client exits.
+    for i in 1 2; do IFS= read -r request && echo "$request"; done | tee -a requests | sh -c "${!#}" |
+        while IFS= read -r line; do
+            [[ $line == E:* && -n $second ]] && exit 255
+            echo "$line"
+            [[ $line == E:* ]] && second=yes
+        done
+else
+    tee -a requests | sh -c "${!#}"
+fi
+'@
+            Set-Content "$testRoot/ssh" $ssh.Replace("`r",'')
+            chmod +x "$testRoot/ssh"
+            $script:server = [pscustomobject]@{ Name='Test'; Kind='SSH'; Host='test.invalid'; User=(id -un) }
+            New-TestClient codex
+        }
+
+        It 'uses the same connection after a client error' {
+            New-TestClient claude
+            Set-Content "$bin/claude.fail" 'fail'
+            $events = @(& $worker -Site $server -Action Update -TimeoutSeconds 5)
+            ($events | Where-Object Status -EQ Failed).Tool | Should -Be 'claude'
+            $events[-1].Status | Should -Be 'Updated'
+            @(Get-Content "$testRoot/connections").Count | Should -Be 1
+        }
+
+        It 'reports <outcome> after a lost reply without a second write' -ForEach @(
+            @{ outcome = 'Updated' }
+            @{ outcome = 'Unverified' }
+        ) {
+            Set-Content "$testRoot/drop" 'drop'
+            if ($outcome -eq 'Unverified') { Set-Content "$bin/codex.keep" 'keep' }
+            $events = @(& $worker -Site $server -Action Update -Tool codex -TimeoutSeconds 5)
+            $events[-1].Status | Should -Be $outcome
+            @(Get-Content "$bin/codex.calls").Count | Should -Be 1
+            @(Get-Content "$testRoot/connections").Count | Should -Be 2
+            (Get-Content "$testRoot/requests") -join ',' | Should -Be 'codex version,codex update,codex version'
+        }
+    }
+}
