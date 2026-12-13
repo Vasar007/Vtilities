@@ -1,0 +1,61 @@
+# Client updates
+
+## Select a scope
+
+Run these examples in PowerShell after you [set up the targets](Vtilities%20-%20Installation.md).
+
+```powershell
+./ai-update.ps1 -Target PC,Server -WhatIf
+./ai-update.ps1 -Target PC,Server -Confirm
+./ai-version.ps1 -PassThru | Where-Object Status -ne OK
+./ai-update.ps1 -Tool codex -Target Server -InstallMissingCodex
+```
+
+`-WhatIf` reads versions and skips changes. `-Confirm` asks once per target.
+If Codex is absent on Linux, `-InstallMissingCodex` allows the official installer to run.
+
+## Execution
+
+```mermaid
+flowchart TD
+    Start[Select targets] --> Local[Local job]
+    Start --> Linux[WSL job]
+    Start --> Remote[One job per SSH host]
+    Local --> Read[Read each client version]
+    Linux --> Read
+    Remote --> Read
+    Read --> Change{Update requested?}
+    Change -->|No| Report[Report the result]
+    Change -->|Yes| Update[Run the installer once]
+    Update --> Verify[Read the installed version]
+    Verify -->|Confirmed| Report
+    Verify -->|No reply| Retry[Retry the read on SSH]
+    Retry --> Report
+```
+
+The default limit is four concurrent jobs. Set `-ThrottleLimit` to change it or use `-Sequential`.
+Each job runs one client at a time. In a normal run, both clients share one SSH or WSL session per target.
+`-TimeoutSeconds` limits each client operation. The default is 600 seconds.
+If you stop an installer, read the installed version before you try again.
+
+## Read the table
+
+The table shows one row per machine and one column per selected client.
+During an update the arrow points to the version that the installer reports. A question mark means the target version is unknown.
+The bar estimates progress from the stages of each operation. Once all jobs finish, it reaches 100%. This includes failed jobs.
+
+| Result | Meaning |
+| --- | --- |
+| OK | The command read the version. |
+| Updated or Installed | The command confirmed a different version or a new installation. |
+| Unchanged | The installed version stayed the same. |
+| Skipped | The command had no approval to make a change. |
+| Missing | The selected client is absent. |
+| Unverified | The update ran or the connection closed. The final state is uncertain. |
+| Failed | A client or connection failed. |
+
+For an uncertain result, run `./ai-version.ps1 -Target Server` before another update.
+The toolkit never restarts a session. Restart an open client to use its new version.
+Use `-Plain` for plain text and `-Verbose` for diagnostic output. Review logs before you share them.
+`-PassThru` returns objects with Target, Tool, Before, Version, Status and Message.
+The exit code is 1 for a missing client, a failure or an uncertain result. Otherwise it is 0.
