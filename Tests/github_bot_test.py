@@ -1,12 +1,15 @@
 """Offline checks for identity selection, local settings and token permissions."""
 
+import hashlib
 import importlib.util
+import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -30,12 +33,7 @@ class LauncherTest(unittest.TestCase):
         profile.parent.mkdir()
         profile.write_bytes((ROOT / "Templates/GitHubBot.example.json").read_bytes())
         self.settings = load("profile_config")
-        with (
-            patch.object(Path, "home", return_value=home),
-            patch.dict(sys.modules, {"profile_config": self.settings}),
-            patch.object(sys, "path", list(sys.path)),
-        ):
-            self.bot = load("bot")
+        self.bot = self.load_bot()
         self.info = {"slug": self.bot.PROFILE["slug"], "installation": 5}
         self.launch = self.enterContext(patch.object(self.bot, "gh_path", return_value=Path("fixture-gh")))
         self.proc = self.enterContext(patch.object(subprocess, "run"))
@@ -45,6 +43,28 @@ class LauncherTest(unittest.TestCase):
         self.enterContext(
             patch.dict(os.environ, GH_TOKEN="ambient", GITHUB_TOKEN="ambient", GH_DEBUG="api")
         )
+
+    def load_bot(self, **settings):
+        """
+        Load a launcher for the test profile. A value of None removes that setting.
+        """
+        path = self.home / ".vtilities/GitHubBot.json"
+        data = {**json.loads(path.read_bytes()), **settings}
+        path.write_text(json.dumps({k: v for k, v in data.items() if v is not None}))
+        with (
+            patch.object(Path, "home", return_value=self.home),
+            patch.dict(sys.modules, {"profile_config": self.settings}),
+            patch.object(sys, "path", list(sys.path)),
+        ):
+            return load("bot")
+
+    def client_files(self):
+        for folder in (".claude", ".codex"):
+            (self.home / folder).mkdir()
+        (self.home / ".claude.json").write_text("{}")
+        (self.home / ".claude/settings.json").write_text("{}")
+        (self.home / ".codex/config.toml").write_text("")
+        return self.home / ".claude/CLAUDE.md", self.home / ".codex/AGENTS.md"
 
     def fake_cli(self, command, **options):
         self.calls.append((command, options["env"]))
@@ -219,6 +239,8 @@ class LauncherTest(unittest.TestCase):
             ("install_dir", "/etc"),
             ("merge_repos", ["user/*"]),
             ("bot_id", True),
+            ("default_identity", "personal"),
+            ("default_identity", ["owner"]),
             ("hosts", {"-oProxy": {}}),
             ("hosts", {"target": {"user": "a", "hostname": "$(command)"}}),
         ):
@@ -303,22 +325,78 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(publish.call_args.args[2].repo, "example-owner/tool")
 
     def test_instruction_upgrade_preserves_other_text(self):
-        home = self.home
-        (home / ".claude").mkdir()
-        (home / ".codex").mkdir()
-        (home / ".claude.json").write_text("{}")
-        (home / ".claude/settings.json").write_text("{}")
-        (home / ".codex/config.toml").write_text("")
-        for rel, rule in (
-            (".claude/CLAUDE.md", self.bot.PREVIOUS_RULE),
-            (".codex/AGENTS.md", self.bot.BASE_RULE),
-        ):
-            (home / rel).write_bytes(("keep\n" + rule + "end\n").replace("\n", "\r\n").encode())
+        claude, codex = self.client_files()
+        for path, rule in ((claude, self.bot.PREVIOUS_RULE), (codex, self.bot.BASE_RULE)):
+            path.write_bytes(("keep\n" + rule + "end\n").replace("\n", "\r\n").encode())
         for path, data, original in self.bot.changes()[2]:
             if path.suffix == ".md":
                 self.assertEqual(data, ("keep\n" + self.bot.RULE + "end\n").replace("\n", "\r\n").encode())
             self.bot.atomic(path, data, original)
         self.assertFalse(self.bot.changes()[2])
-        (home / ".codex/AGENTS.md").write_text("## GitHub bot\ncustom text")
-        with self.assertRaises(RuntimeError):
-            self.bot.changes()
+
+    def test_default_identity_selects_the_rules_and_migrates_both_ways(self):
+        claude, codex = self.client_files()
+        owner = self.load_bot(default_identity="owner")
+        unset = self.load_bot(default_identity=None)
+        original = ("keep\n" + unset.RULE + "end\n").replace("\n", "\r\n").encode()
+        claude.write_bytes(original)
+        for launcher, default, other in (
+            (owner, "publish to GitHub as `example-owner` with the plain `gh` CLI", "## GitHub bot"),
+            (unset, "By default, publish as `example-agent[bot]`", "## GitHub identity"),
+            (owner, "run `gh api user --jq .login` in the same shell", "Do not use plain `gh`"),
+        ):
+            for path, data, before in launcher.changes()[2]:
+                launcher.atomic(path, data, before)
+            self.assertFalse(launcher.changes()[2])
+            for path in (claude, codex):
+                text = path.read_text()
+                self.assertIn(default, text)
+                self.assertNotIn(other, text)
+                self.assertEqual(text.count("## GitHub "), 1)
+            self.assertTrue(claude.read_bytes().startswith(b"keep\r\n\r\n## GitHub "))
+            self.assertTrue(claude.read_bytes().endswith(b"\r\nend\r\n"))
+            if launcher is unset:
+                self.assertEqual(claude.read_bytes(), original)
+
+    def test_rules_that_setup_did_not_write_stop_both_defaults(self):
+        claude, codex = self.client_files()
+        owner = self.load_bot(default_identity="owner")
+        for launcher in (self.bot, owner):
+            codex.write_text(launcher.RULE)
+            for text in (
+                "## GitHub bot\ncustom text\n",
+                "## GitHub identity\ncustom text\n",
+                owner.BOT_RULE + owner.OWNER_RULE,
+                launcher.RULE + launcher.RULE,
+                launcher.RULE + "\n## GitHub identity\nmy own rules\n",
+                launcher.RULE.replace("Never repeat an uncertain write.", "Retry once."),
+            ):
+                claude.write_text(text)
+                with self.subTest(text=text[:40]):
+                    self.assertRaisesRegex(RuntimeError, "instructions changed", launcher.changes)
+
+    def test_generated_rules_keep_the_text_that_hosts_already_store(self):
+        # Hosts store this text. For new wording, keep the old text in MANAGED, then update the digest.
+        for rule, digest in (
+            (self.bot.BOT_RULE, "fdff378d88762bfac8a37e1301261bbee0adbfa819f4fe7b210c8bf007559651"),
+            (self.bot.OWNER_RULE, "ad233214dddea1f635d2d326f00d3b2639a585ca1b0c90fb4681a36d57c37382"),
+        ):
+            self.assertEqual(hashlib.sha256(rule.encode()).hexdigest(), digest)
+
+    def test_status_reports_the_default_identity_of_this_host(self):
+        for default, expected in (("bot", "example-agent[bot]"), ("owner", "example-owner")):
+            launcher = self.load_bot(default_identity=default)
+            launcher.RECORD.parent.mkdir(parents=True, exist_ok=True)
+            launcher.RECORD.write_text(json.dumps({"slug": "example-agent", "app": 1, "fingerprint": "fp"}))
+            output = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["bot.py", "status"]),
+                patch.object(launcher, "secret", return_value=b"dummy"),
+                patch.object(launcher, "fingerprint", return_value="fp"),
+                patch.object(launcher, "probe"),
+                patch.object(launcher, "run_gh"),
+                patch.object(launcher, "changes", return_value=({}, {"command": "python3"}, [])),
+                redirect_stdout(output),
+            ):
+                launcher.main()
+            self.assertIn("Default identity in the client rules: " + expected, output.getvalue())
