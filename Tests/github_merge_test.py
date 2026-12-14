@@ -136,6 +136,14 @@ class MergeTests(unittest.TestCase):
             {
                 "statusCheckRollup": {
                     "state": "SUCCESS",
+                    "contexts": page(
+                        {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"}
+                    ),
+                }
+            },
+            {
+                "statusCheckRollup": {
+                    "state": "SUCCESS",
                     "contexts": page({"__typename": "StatusContext", "state": "FAILURE"}),
                 }
             },

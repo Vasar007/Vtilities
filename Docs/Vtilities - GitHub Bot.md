@@ -24,9 +24,9 @@ Do not place keys, credentials, downloaded programs or personal configuration in
 4. Set `connector_id` to the GitHub connector ID from the local Codex app list. This disables that personal connector in Codex.
 5. Set `install_dir` to a path relative to the home folder. Use the same relative path on each host.
 6. Set `bot_id` to the numeric ID of the bot user. For a new registration, omit it until setup reports the ID.
-7. Keep `merge_repos` empty unless you plan to [enable merges](#optional-squash-merge).
+7. Leave `merge_repos` and `release_repos` empty until you approve [merges or releases](#optional-squash-merge).
 
-Run the following commands in the checkout on each host. To update the four installed Python files, add `-Update`.
+Run the following commands in the checkout on each host. To update the installed Python files, add `-Update`.
 The installer preserves credentials and local data. The launcher runs the installed copy.
 After an upgrade, run `./Invoke-GitHubBot.ps1 configure` on each configured host to update the client rules.
 The controller can also update those rules with `-Setup --hosts` and the target names.

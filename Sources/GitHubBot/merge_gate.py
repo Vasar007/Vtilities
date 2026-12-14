@@ -115,6 +115,7 @@ def _preflight(binary, env, repo, number, sha):
     owner, name = repo.split("/")
     variables = {"owner": owner, "name": name, "number": number}
     seen = set()
+    success = False
     while True:
         result = _api(binary, env, "graphql", {"query": _QUERY, "variables": variables}, "POST")
         repository = result["data"]["repository"]
@@ -133,6 +134,7 @@ def _preflight(binary, env, repo, number, sha):
         contexts = checks["contexts"]
         if not contexts["nodes"] or not all(_passed(node) for node in contexts["nodes"]):
             raise RuntimeError("A check failed, is missing or is still running.")
+        success |= any(c.get("conclusion", c.get("state")) == "SUCCESS" for c in contexts["nodes"])
         reviews = pr["latestOpinionatedReviews"]
         if pr["reviewDecision"] not in (None, "APPROVED") or any(
             node["state"] not in ("APPROVED", "DISMISSED") for node in reviews["nodes"]
@@ -153,6 +155,8 @@ def _preflight(binary, env, repo, number, sha):
             variables[field] = cursor
             more = True
         if not more:
+            if not success:
+                raise RuntimeError("At least one check must succeed.")
             return
 
 

@@ -7,5 +7,6 @@
     "connector_id": "connector_example",
     "install_dir": ".local/share/example-tools/github-bot",
     "merge_repos": [],
+    "release_repos": [],
     "hosts": {}
 }

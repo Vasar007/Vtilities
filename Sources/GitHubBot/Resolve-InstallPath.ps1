@@ -34,7 +34,7 @@ foreach ($part in $profileData['install_dir'].Split('/')) {
         throw 'Choose an install_dir outside the repository.'
     }
 }
-$files = @('bot.py', 'setup.py', 'merge_gate.py', 'profile_config.py')
+$files = @('bot.py', 'setup.py', 'merge_gate.py', 'release_gate.py', 'profile_config.py')
 foreach ($name in $files) {
     $target = Join-Path $directory $name
     Assert-PlainPath $target

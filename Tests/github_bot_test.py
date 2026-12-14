@@ -124,6 +124,7 @@ class LauncherTest(unittest.TestCase):
         with patch.object(self.bot, "installation_token") as mint:
             for args in (
                 ["pr", "merge", "2"],
+                ["release", "create", "v1.0.0"],
                 ["pr", "-R", "x/y", "merge", "2"],
                 ["api", "graphql", "-iH", "custom"],
                 ["api", "--hostname=other", "test"],
@@ -224,6 +225,83 @@ class LauncherTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.settings.validate({**self.bot.PROFILE, key: value})
 
+    def test_owner_pattern_is_separate_for_each_operation(self):
+        owner = self.bot.PERSONAL.lower()
+        repo = owner + "/tool"
+        self.bot.PROFILE["merge_repos"] = [owner + "/*"]
+        self.settings.validate(self.bot.PROFILE)
+        with patch.object(self.bot, "signed", return_value="mock"), patch.object(self.bot, "github") as api:
+            for kw in [
+                {"merge_repo": "other/tool"},
+                {"release_repo": repo},
+                {"merge_repo": repo, "release_repo": repo},
+                {"merge_repo": owner + "/*"},
+            ]:
+                with self.assertRaises(RuntimeError), self.bot.installation_token({}, 5, b"dummy", **kw):
+                    self.fail("Unexpected token")
+            api.assert_not_called()
+            self.bot.PROFILE["release_repos"] = [owner + "/*"]
+            api.return_value = {
+                "token": "mock",
+                "permissions": {"contents": "write"},
+                "repositories": [{"full_name": repo}],
+            }
+            for key in ["merge_repo", "release_repo"]:
+                with self.bot.installation_token({}, 5, b"dummy", **{key: repo}):
+                    payload = api.call_args.kwargs["payload"]
+                    self.assertEqual(payload["repositories"], ["tool"])
+                    self.assertEqual(payload["permissions"]["contents"], "write")
+                    self.assertNotIn("issues", payload["permissions"])
+                    self.assertNotIn("workflows", payload["permissions"])
+                api.assert_called_with("/installation/token", "mock", revoke=True)
+
+    def test_release_routes_only_to_the_scoped_gate(self):
+        gate = Mock()
+        gate.parse.return_value.repo = "example-owner/tool"
+        gate.publish.return_value = 0
+        args = ["release", "create", "v1.2.3"]
+        with (
+            patch.dict(sys.modules, {"release_gate": gate, "merge_gate": Mock()}),
+            patch.object(self.bot, "installation_token", return_value=nullcontext("mock-app")) as mint,
+        ):
+            self.assertEqual(self.bot.run_gh(self.info, b"dummy", ["--mode", "full", *args]), 0)
+        mint.assert_called_once_with(self.info, 5, b"dummy", release_repo="example-owner/tool")
+        gate.publish.assert_called_once()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_real_parser_selects_one_release_repository_and_never_uses_merge(self):
+        release = load("release_gate")
+        merge = Mock()
+        with (
+            patch.dict(sys.modules, {"merge_gate": merge, "release_gate": release}),
+            patch.object(release, "publish", return_value=0) as publish,
+            patch.object(self.bot, "installation_token", return_value=nullcontext("mock-app")) as mint,
+        ):
+            result = self.bot.run_gh(
+                self.info,
+                b"dummy",
+                [
+                    "--mode",
+                    "full",
+                    "release",
+                    "create",
+                    "v1.0.0",
+                    "--repo",
+                    "Example-Owner/Tool",
+                    "--target",
+                    "a" * 40,
+                    "--title",
+                    "Sample",
+                    "--notes-file",
+                    "notes.md",
+                ],
+            )
+        self.assertEqual(result, 0)
+        mint.assert_called_once_with(self.info, 5, b"dummy", release_repo="example-owner/tool")
+        merge.merge.assert_not_called()
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.args[2].repo, "example-owner/tool")
+
     def test_instruction_upgrade_preserves_other_text(self):
         home = self.home
         (home / ".claude").mkdir()
@@ -231,10 +309,11 @@ class LauncherTest(unittest.TestCase):
         (home / ".claude.json").write_text("{}")
         (home / ".claude/settings.json").write_text("{}")
         (home / ".codex/config.toml").write_text("")
-        for rel in (".claude/CLAUDE.md", ".codex/AGENTS.md"):
-            (home / rel).write_bytes(
-                ("keep\n" + self.bot.PREVIOUS_RULE + "end\n").replace("\n", "\r\n").encode()
-            )
+        for rel, rule in (
+            (".claude/CLAUDE.md", self.bot.PREVIOUS_RULE),
+            (".codex/AGENTS.md", self.bot.BASE_RULE),
+        ):
+            (home / rel).write_bytes(("keep\n" + rule + "end\n").replace("\n", "\r\n").encode())
         for path, data, original in self.bot.changes()[2]:
             if path.suffix == ".md":
                 self.assertEqual(data, ("keep\n" + self.bot.RULE + "end\n").replace("\n", "\r\n").encode())
