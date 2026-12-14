@@ -10,6 +10,23 @@ The local MCP server manages its own installation tokens.
 | Issues and pull requests | Read and write |
 | Contents, checks, actions, commit statuses and metadata | Read |
 
+## Choose repositories
+
+The local profile uses two independent lists. Both start empty.
+Use exact repository names to limit an operation. To include current and future repositories of the configured owner, use `owner/*`.
+The launcher rejects other owners and partial name patterns. Each command targets one repository.
+
+```json
+{
+  "merge_repos": ["example-owner/*"],
+  "release_repos": ["example-owner/tool"]
+}
+```
+
+In the controller profile, `approved_permissions` can record extra permissions that the owner already granted to the installation.
+Setup rejects unknown grants. Keep the installation small. The local profile cannot limit another program with the same private key.
+The MCP server uses its own tokens and exposes a fixed tool list.
+
 ## Merge a pull request
 
 Leave `merge_repos` empty to keep merges off.
@@ -18,7 +35,7 @@ Grant this permission only after a review. The permission covers code changes in
 A local list limits the launcher. It cannot restrict another program with the same private key.
 For stronger isolation, keep the installation small or use a separate app.
 
-1. Add exact names such as `example-owner/tool` to `merge_repos` on each authorized host and the controller.
+1. Set `merge_repos` on each authorized host and the controller.
 2. In GitHub App permissions, set Contents to read and write. Approve the installation update on GitHub.
 3. Get explicit permission for full mode. Check the repository, pull request number and full commit ID.
 
@@ -26,10 +43,27 @@ For stronger isolation, keep the installation small or use a separate app.
 ./Invoke-GitHubBot.ps1 gh --mode full pr merge 42 --repo example-owner/tool --squash --match-head-commit $sha
 ```
 
-The launcher requests a write token for one repository. Other CLI commands keep read access to Contents.
+The launcher requests a write token for one repository. Ordinary CLI commands keep read access to Contents.
 The check covers the head commit, CI, reviews, unresolved threads, draft status and merge state.
 The launcher refuses queued changes and admin overrides. GitHub enforces branch rules at merge time.
 If GitHub does not return a result, read the pull request before another attempt. The launcher never retries a merge.
+
+## Publish a release
+
+Add the repository to `release_repos`. Approve the release and the exact commit before you select full mode.
+The [release endpoint](https://docs.github.com/en/rest/releases/releases#create-a-release) needs Contents write access.
+The launcher uses a separate token for the named repository. It does not request Workflows write access.
+
+```powershell
+./Invoke-GitHubBot.ps1 gh --mode full release create v1.2.3 --repo example-owner/tool --target $sha --title "Version 1.2.3" --notes-file ./notes.md
+```
+
+The target must be the current head of the default branch. The version must be a stable version such as `v1.2.3`.
+The launcher requires a successful GitHub Actions suite and a successful check. If every job skipped, the command stops.
+The check also stops on an existing tag or release.
+The launcher creates the tag at the exact commit before it publishes. If another publisher takes the tag first, the command stops.
+If publication fails after tag creation, the tag stays in the repository. Inspect the tag and release before any manual recovery.
+It reads the published notes, author and tag back. If a response is lost, check GitHub before another attempt.
 
 ## Personal projects
 

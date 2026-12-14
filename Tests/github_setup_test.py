@@ -37,16 +37,29 @@ def load_setup(root, merge=False):
             "server": {
                 "hostname": "host",
                 "user": "worker",
-                "recovery": {"admin": "control", "uid": 501, "service": "restore-key", "credential": "app.cred"},
+                "recovery": {
+                    "admin": "control",
+                    "uid": 501,
+                    "service": "restore-key",
+                    "credential": "app.cred",
+                },
             },
         },
     }
     bot = SimpleNamespace(
-        ROOT=root, PROFILE=profile, require=require, fingerprint=fingerprint,
+        ROOT=root,
+        PROFILE=profile,
+        require=require,
+        fingerprint=fingerprint,
         github=Mock(side_effect=AssertionError("Unexpected network request")),
-        signed=Mock(return_value="dummy"), installation_token=Mock(return_value=nullcontext("dummy")),
-        secret=Mock(return_value=b"pc"), activate=Mock(), verify_server=Mock(), node_path=Mock(),
-        gh_path=Mock(return_value=Path(__file__)), changes=Mock(),
+        signed=Mock(return_value="dummy"),
+        installation_token=Mock(return_value=nullcontext("dummy")),
+        secret=Mock(return_value=b"pc"),
+        activate=Mock(),
+        verify_server=Mock(),
+        node_path=Mock(),
+        gh_path=Mock(return_value=Path(__file__)),
+        changes=Mock(),
         atomic=lambda p, data, *args: p.write_bytes(data),
     )
     spec = importlib.util.spec_from_file_location("test_setup", SOURCE / "setup.py")
@@ -62,13 +75,17 @@ class SetupTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.setup = load_setup(self.root)
-        for name in ("bot.py", "merge_gate.py", "profile_config.py"):
+        for name in ("bot.py", "merge_gate.py", "release_gate.py", "profile_config.py"):
             (self.root / name).write_bytes(name.encode())
         self.app = {"app": 1, "slug": "example-tools"}
         self.setup.APP.write_text(json.dumps(self.app))
         self.target = {
-            "id": 5, "account": {"login": "example"}, "app_id": 1, "app_slug": "example-tools",
-            "repository_selection": "all", "permissions": dict(self.setup.RIGHTS, metadata="read"),
+            "id": 5,
+            "account": {"login": "example"},
+            "app_id": 1,
+            "app_slug": "example-tools",
+            "repository_selection": "all",
+            "permissions": dict(self.setup.RIGHTS, metadata="read"),
         }
         self.viewer = {"data": {"viewer": {"login": "example-tools[bot]", "databaseId": 42}}}
         self.repo = {"name": "repo", "owner": {"login": "example"}}
@@ -93,7 +110,8 @@ class SetupTests(unittest.TestCase):
     def test_both_repository_selections_skip_archived_pages(self):
         for selection in ("selected", "all"):
             self.setup.github.side_effect = [
-                dict(self.target, repository_selection=selection), self.viewer,
+                dict(self.target, repository_selection=selection),
+                self.viewer,
                 {"repositories": [dict(self.repo, archived=True)] * 100, "total_count": 101},
                 {"repositories": [self.repo], "total_count": 101},
             ]
@@ -117,8 +135,10 @@ class SetupTests(unittest.TestCase):
             patch("builtins.input", return_value="YES"),
         ):
             self.setup.main()
-        self.assertEqual([call.args for call in remote.call_args_list],
-                         [("guest",), ("guest", "configure"), ("guest", "status")])
+        self.assertEqual(
+            [call.args for call in remote.call_args_list],
+            [("guest",), ("guest", "configure"), ("guest", "status")],
+        )
 
     def test_write_access_requires_an_explicit_merge_repository(self):
         write = dict(self.target, permissions=dict(self.target["permissions"], contents="write"))
@@ -132,9 +152,24 @@ class SetupTests(unittest.TestCase):
             enabled.github.side_effect = [target, self.viewer, {"repositories": [self.repo]}]
             self.assertEqual(enabled.installation(self.app, b"pc")["installation"], 5)
 
+    def test_explicit_extra_permissions_do_not_hide_missing_grants(self):
+        self.setup.bot.PROFILE["approved_permissions"] = {"actions": "write", "deployments": "write"}
+        perms = dict(self.target["permissions"], actions="write", deployments="write")
+        self.setup.github.side_effect = [
+            dict(self.target, permissions=perms),
+            self.viewer,
+            {"repositories": [self.repo]},
+        ]
+        self.assertEqual(self.setup.installation(self.app, b"pc")["installation"], 5)
+        del perms["pull_requests"]
+        self.setup.github.side_effect = [dict(self.target, permissions=perms)]
+        with self.assertRaisesRegex(RuntimeError, "permissions"):
+            self.setup.installation(self.app, b"pc")
+
     def test_wrong_owner_scope_and_identity_fail_before_repository_access(self):
         for target in (
-            dict(self.target, account={"login": "other"}), dict(self.target, repository_selection="unknown"),
+            dict(self.target, account={"login": "other"}),
+            dict(self.target, repository_selection="unknown"),
             dict(self.target, permissions=dict(self.target["permissions"], administration="write")),
             dict(self.target, suspended_at="yesterday"),
         ):
@@ -165,7 +200,7 @@ class SetupTests(unittest.TestCase):
         self.setup.github.assert_not_called()
 
     def test_remote_checks_every_import_before_it_receives_a_key(self):
-        modules = ["bot.py", "merge_gate.py", "profile_config.py"]
+        modules = ["bot.py", "merge_gate.py", "release_gate.py", "profile_config.py"]
         self.start.side_effect = None
         self.start.return_value = SimpleNamespace(returncode=0, stdout=b"ok")
         for host in ("guest", "server"):

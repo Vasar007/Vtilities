@@ -1,6 +1,6 @@
 BeforeAll {
     $script:repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-    $script:files = @('bot.py', 'setup.py', 'merge_gate.py', 'profile_config.py')
+    $script:files = @('bot.py', 'setup.py', 'merge_gate.py', 'release_gate.py', 'profile_config.py')
     function Set-TestInstallPath {
         param([string]$Path)
         [IO.File]::WriteAllText($config, (@{install_dir = $Path} | ConvertTo-Json))
@@ -38,7 +38,7 @@ sys.exit(17 if "fail" in sys.argv else 0)
         $env:HOME = $savedHome
     }
 
-    It 'previews without a write and copies only the four scripts' {
+    It 'previews without a write and copies only the listed scripts' {
         Set-Content -LiteralPath "$source/extra.py" -Value 'unexpected'
         & $install -WhatIf
         Test-Path -LiteralPath $destination | Should -BeFalse

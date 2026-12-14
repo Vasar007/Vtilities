@@ -29,20 +29,28 @@ def validate(data):
         positive(data, "bot_id")
     field(data, "credential_prefix", identifier)
     field(data, "connector_id", r"connector_[A-Za-z0-9_-]+")
+    approved = data.get("approved_permissions", {})
+    if not isinstance(approved, dict) or any(
+        not re.fullmatch(r"[a-z0-9_]+", k) or v not in ("read", "write", "admin")
+        for k, v in approved.items()
+    ):
+        raise ValueError("Check approved_permissions in the controller profile.")
     field(data, "install_dir", r"(?:[.]?[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[.]?[A-Za-z0-9_][A-Za-z0-9_.-]*")
     if "kernel" in data:
         kernel = data["kernel"]
         field(kernel, "hostname", identifier)
         positive(kernel, "uid")
         positive(kernel, "app_id")
-    repos = data.get("merge_repos", [])
-    if not isinstance(repos, list) or any(
-        not isinstance(value, str)
-        or not re.fullmatch(login + r"/[A-Za-z0-9_.-]+", value)
-        or value.split("/")[1] in (".", "..")
-        for value in repos
-    ):
-        raise ValueError("Use exact owner/repository names in merge_repos")
+    for policy in ("merge_repos", "release_repos"):
+        repos = data.get(policy, [])
+        if not isinstance(repos, list) or any(
+            not isinstance(value, str)
+            or not re.fullmatch(login + r"/(?:[A-Za-z0-9_.-]+|\*)", value)
+            or value.split("/")[0].casefold() != data["owner"].casefold()
+            or value.split("/")[1] in (".", "..")
+            for value in repos
+        ):
+            raise ValueError(f"Use owner/repository or owner/* for the configured owner in {policy}.")
     targets = data.get("hosts", {})
     if not isinstance(targets, dict):
         raise ValueError("Expected a host map")

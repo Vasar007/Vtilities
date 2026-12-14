@@ -24,7 +24,7 @@ from bot import github, signed
 OWNER = bot.PROFILE["owner"]
 APP = bot.ROOT / "app.json"
 RIGHTS = {
-    "contents": "write" if bot.PROFILE.get("merge_repos") else "read",
+    "contents": "write" if bot.PROFILE.get("merge_repos") or bot.PROFILE.get("release_repos") else "read",
     "actions": "read",
     "checks": "read",
     "statuses": "read",
@@ -112,7 +112,7 @@ def register():
         result = github("/app-manifests/" + server.code + "/conversions", post=True)
     bot.require(
         result["owner"]["login"] == OWNER and result["slug"] == bot.PROFILE["slug"],
-        "Check the app name and owner in Developer settings."
+        "Check the app name and owner in Developer settings.",
     )
     app = {"app": result["id"], "slug": result["slug"]}
     pem = result["pem"].encode("ascii")
@@ -149,13 +149,24 @@ def installation(app, pem):
     bot.require(scope in {"all", "selected"}, "GitHub returned an unknown repository selection.")
     print(f"GitHub installation {target['id']} on {OWNER}: {scope} repositories.")
     perms = target["permissions"]
+    approved = bot.PROFILE.get("approved_permissions", {})
     bot.require(
-        all(perms.get(k) == v or (k == "contents" and perms.get(k) == "read") for k, v in RIGHTS.items())
-        and all(k in RIGHTS or (k == "metadata" and v == "read") for k, v in perms.items()),
+        all(
+            perms.get(k) == v
+            or (k == "contents" and perms.get(k) == "read")
+            or (v == "read" and perms.get(k) == "write" and approved.get(k) == "write")
+            for k, v in RIGHTS.items()
+        )
+        and all(
+            k in RIGHTS or (k == "metadata" and v == "read") or approved.get(k) == v
+            for k, v in perms.items()
+        ),
         "Check the app permissions. The setup stops if the permissions differ.",
     )
+    if any(k != "metadata" and RIGHTS.get(k) != v and approved.get(k) == v for k, v in perms.items()):
+        print("The installation has extra permissions. Check the key holders before deployment.")
     if RIGHTS["contents"] == "write" and perms["contents"] == "read":
-        print("The installation has read access to Contents. A merge needs write access.")
+        print("The installation has read access to Contents. Merges and releases need write access.")
     with bot.installation_token(app, target["id"], pem) as token:
         response = github("/graphql", token, query="query { viewer { login databaseId } }")
         viewer = (response.get("data") or {}).get("viewer") or {}
@@ -192,32 +203,48 @@ def ssh_command(alias, command):
     return [
         str(SYSTEM / "OpenSSH/ssh.exe"),
         "-T",
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "ConnectTimeout=8",
-        alias, command,
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=8",
+        alias,
+        command,
     ]
 
 
 def remote(host, action="check", packet=None, *, read_key=False):
     target = HOSTS[host]
-    bot.require(action in {"check", "receive", "fingerprint", "status", "configure"}, "Unknown host action.")
+    bot.require(
+        action in {"check", "receive", "fingerprint", "status", "configure"}, "Unknown host action."
+    )
     # Check every imported module before the launcher reads a key from the pipe.
     checks = []
-    for name in ("bot.py", "merge_gate.py", "profile_config.py"):
+    for name in ("bot.py", "merge_gate.py", "release_gate.py", "profile_config.py"):
         digest = hashlib.sha256((bot.ROOT / name).read_bytes()).hexdigest()
         checks.append(f"echo '{digest}  {name}' | sha256sum --check --status")
     cmd = (
         f'test "$(hostname)" = {shlex.quote(target["hostname"])} && '
         f'test "$(id -un)" = {shlex.quote(target["user"])} && '
-        f'cd {shlex.quote("./" + bot.PROFILE["install_dir"])} && '
-        + " && ".join(checks) + f" && /usr/bin/python3 -I -B bot.py {action}"
+        f"cd {shlex.quote('./' + bot.PROFILE['install_dir'])} && "
+        + " && ".join(checks)
+        + f" && /usr/bin/python3 -I -B bot.py {action}"
     )
     if read_key:
         cmd += " && /usr/bin/python3 -I -B bot.py fingerprint"
     if "distribution" in target:
-        argv = [str(SYSTEM / "wsl.exe"), "--distribution", target["distribution"],
-                "--cd", "~", "--", "sh", "-c", cmd]
+        argv = [
+            str(SYSTEM / "wsl.exe"),
+            "--distribution",
+            target["distribution"],
+            "--cd",
+            "~",
+            "--",
+            "sh",
+            "-c",
+            cmd,
+        ]
     else:
         argv = ssh_command(host, cmd)
     result = sp.run(argv, input=packet or b"", timeout=180, capture_output=True, check=False)
@@ -243,8 +270,8 @@ def recovery(host, action, pem=None, expected=None):
     guard = (
         f'set -eu; test "$(hostname)" = {shlex.quote(target["hostname"])}; test "$(id -u)" = 0; '
         f'test "$(id -u -- {user})" = {int(config["uid"])}; '
-        f'service={shlex.quote(config["service"] + ".service")}; '
-        f'cred={shlex.quote("/etc/credstore.encrypted/" + config["credential"])}; '
+        f"service={shlex.quote(config['service'] + '.service')}; "
+        f"cred={shlex.quote('/etc/credstore.encrypted/' + config['credential'])}; "
         f'test "$(systemctl show -p User --value "$service")" = {user}; '
     )
     if action == "prepare":
@@ -278,7 +305,10 @@ def recovery(host, action, pem=None, expected=None):
         raise RuntimeError("Unknown recovery action.")
     result = sp.run(
         ssh_command(config["admin"], guard + command),
-        input=pem or b"", capture_output=True, timeout=60, check=False,
+        input=pem or b"",
+        capture_output=True,
+        timeout=60,
+        check=False,
     )
     bot.require(result.returncode != 42, "No encrypted copy matches the key. Repeat the key import.")
     bot.require(
@@ -346,7 +376,9 @@ def main():
         metavar=("HOST", "PEM"),
         help="Assign a separate key to windows or a configured host.",
     )
-    parser.add_argument("--restore", metavar="HOST", choices=list(HOSTS), help="Reload an encrypted system credential.")
+    parser.add_argument(
+        "--restore", metavar="HOST", choices=list(HOSTS), help="Reload an encrypted system credential."
+    )
     args = parser.parse_args()
     if args.restore:
         host = args.restore

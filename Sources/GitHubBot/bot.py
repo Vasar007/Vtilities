@@ -48,7 +48,7 @@ For a missing command, use the local GitHub MCP server named `github`. Both use 
 On an identity error or missing access, stop and report it. Never retry under the personal account.
 Do not use plain `gh`, a personal connector, T3 write tools or a personal token for these operations.
 """
-RULE = f"""
+BASE_RULE = f"""
 ## GitHub bot
 
 Use `python3 -I -B "$HOME/{FOLDER}/bot.py" gh` for GitHub CLI commands.
@@ -66,6 +66,10 @@ Use the owner's verified Git identity only for commits explicitly requested in t
 If the signing policy conflicts with the chosen identity, stop and report it.
 Preserve signing rules and existing authors. Never change global Git settings. Each write still needs its usual approval.
 """
+RULE = BASE_RULE + (
+    "For an authorized release in full mode, use only the bot with `gh --mode full release create`.\n"
+    "Pass the exact commit SHA, release title and notes file. Never repeat an uncertain write.\n"
+)
 
 
 def require(ok, message):
@@ -240,7 +244,7 @@ def signed(app, pem):
 
 
 @contextmanager
-def installation_token(app, installation, pem, *, merge_repo=None):
+def installation_token(app, installation, pem, *, merge_repo=None, release_repo=None):
     require(type(installation) is int and installation > 0, "Invalid installation ID.")
     path = f"/app/installations/{installation}/access_tokens"
     permissions = {
@@ -252,14 +256,23 @@ def installation_token(app, installation, pem, *, merge_repo=None):
         "statuses": "read",
     }
     payload = {"permissions": permissions}
-    if merge_repo:
+    require(not (merge_repo and release_repo), "Choose one operation per token.")
+    write_repo = merge_repo or release_repo
+    if write_repo:
+        policy = "merge_repos" if merge_repo else "release_repos"
+        allowed = {r.casefold() for r in PROFILE.get(policy, [])}
+        owner = PERSONAL.casefold()
         require(
-            merge_repo in [r.casefold() for r in PROFILE.get("merge_repos", [])]
-            and merge_repo.split("/")[0] == PERSONAL.casefold(),
-            "This repository has no merge authorization.",
+            re.fullmatch(r"[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+", write_repo)
+            and not write_repo.endswith(("/.", "/.."))
+            and write_repo.split("/")[0] == owner
+            and (write_repo in allowed or owner + "/*" in allowed),
+            f"Check {policy}. This repository has no authorization for that operation.",
         )
-        payload["repositories"] = [merge_repo.split("/")[1]]
+        payload["repositories"] = [write_repo.split("/")[1]]
         permissions["contents"] = "write"
+        permissions.pop("issues")
+        permissions["pull_requests"] = "read" if release_repo else "write"
     issued = github(path, signed(app, pem), post=True, payload=payload)
     token = issued["token"]
     require(isinstance(token, str) and token.strip(), "GitHub did not issue an installation token.")
@@ -267,10 +280,10 @@ def installation_token(app, installation, pem, *, merge_repo=None):
         require(
             issued["permissions"].get("contents") == permissions["contents"], "Wrong token permissions."
         )
-        if merge_repo:
+        if write_repo:
             require(
-                [repo["full_name"].casefold() for repo in issued.get("repositories", [])] == [merge_repo],
-                "The merge token must cover only the requested repository.",
+                [repo["full_name"].casefold() for repo in issued.get("repositories", [])] == [write_repo],
+                "The write token must cover only the requested repository.",
             )
         yield token
     finally:
@@ -350,7 +363,7 @@ def check_gh_args(args):
     return subcommand
 
 
-def checked_gh(args, expected, env, *, merge=False):
+def checked_gh(args, expected, env, *, merge=False, release=None):
     binary = gh_path()
     env.update(
         GH_HOST="github.com",
@@ -387,6 +400,14 @@ def checked_gh(args, expected, env, *, merge=False):
         import merge_gate
 
         return merge_gate.merge(binary, env, args)
+    if release is not None:
+        import merge_gate
+        import release_gate
+
+        def request(path, **kwargs):
+            return github(path, env["GH_TOKEN"], **kwargs)
+
+        return release_gate.publish(request, merge_gate._passed, release, expected)
     return sp.run([str(binary), *args], env=env, check=False).returncode
 
 
@@ -442,24 +463,35 @@ def discussion(args, expected, env):
 
 def run_gh(info, pem, args):
     merge_repo = None
+    release = None
     if args[:2] == ["--mode", "full"]:
-        import merge_gate
-
         args = args[2:]
-        merge_repo = merge_gate.target_repo(args)
+        if args[:2] == ["release", "create"]:
+            import release_gate
+
+            release = release_gate.parse(args)
+        else:
+            import merge_gate
+
+            merge_repo = merge_gate.target_repo(args)
     else:
         command = check_gh_args(args)
         require(
             not (args[0] == "pr" and command == "merge"),
             "A merge needs --mode full and the exact head SHA.",
         )
+        require(
+            not (args[0] == "release" and command in {"create", "new"}),
+            "A release needs --mode full and the exact target SHA.",
+        )
+    scope = {"release_repo": release.repo} if release else {"merge_repo": merge_repo}
     with (
         tempfile.TemporaryDirectory(prefix="github-bot-") as config,
-        installation_token(info, info["installation"], pem, merge_repo=merge_repo) as token,
+        installation_token(info, info["installation"], pem, **scope) as token,
     ):
         env = process_env()
         env.update(GH_TOKEN=token, GH_CONFIG_DIR=config)
-        return checked_gh(args, info["slug"] + "[bot]", env, merge=bool(merge_repo))
+        return checked_gh(args, info["slug"] + "[bot]", env, merge=bool(merge_repo), release=release)
 
 
 def process_env():
@@ -666,7 +698,15 @@ def changes():
         if RULE.strip().encode() in content.replace(b"\r\n", b"\n"):
             continue
         if b"## GitHub bot" in content:
-            old = PREVIOUS_RULE.strip().encode()
+            old = (
+                (
+                    BASE_RULE
+                    if BASE_RULE.strip().encode() in content.replace(b"\r\n", b"\n")
+                    else PREVIOUS_RULE
+                )
+                .strip()
+                .encode()
+            )
             sep = b"\n" if old in content else b"\r\n"
             old = old.replace(b"\n", sep)
             require(content.count(old) == 1, "The GitHub instructions changed. Check the file first.")
