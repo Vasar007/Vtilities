@@ -1,0 +1,103 @@
+# GitHub bot for coding agents
+
+The launcher uses a GitHub App for the GitHub CLI and the local GitHub MCP server.
+A human can request a personal identity for one specific action. The next command uses the app again.
+The launcher never changes the active CLI account or global Git configuration.
+
+## Before installation
+
+- Use PowerShell 7.3 or later. This version preserves quotes and empty arguments across the native command boundary.
+- Use Python 3.11 or later. The standard library reads TOML, checks file hashes and calls the platform credential stores.
+- Use Node.js with RSA support. It signs short requests in memory without an extra Python package.
+- Install GitHub CLI in its standard location. The [GitHub MCP server](https://github.com/github/github-mcp-server/releases/tag/v2.3.0) needs a separate binary.
+- Install both Claude Code and Codex. Start each client once to create its configuration.
+
+Use a Windows PC for registration. Linux targets need SSH or WSL and systemd credentials.
+Use a private working folder outside Git for each installation.
+Do not place keys, credentials, downloaded programs or personal configuration in the checkout.
+
+## Set up the profile
+
+1. Copy [the example](../Templates/GitHubBot.example.json) to `~/.vtilities/GitHubBot.json` on each host.
+2. Set `owner`, `app_name` and `slug` to the account, display name and GitHub App slug.
+3. Set `credential_prefix` to a unique name. Keep the existing prefix for an upgrade.
+4. Set `connector_id` to the GitHub connector ID from the local Codex app list. This disables that personal connector in Codex.
+5. Set `install_dir` to a path relative to the home folder. Use the same relative path on each host.
+6. Set `bot_id` to the numeric ID of the bot user. For a new registration, omit it until setup reports the ID.
+7. Keep `merge_repos` empty unless you plan to [enable merges](#optional-squash-merge).
+
+Run the following commands in the checkout on each host. To update the four installed Python files, add `-Update`.
+The installer preserves credentials and local data. The launcher runs the installed copy.
+After an upgrade, run `./Invoke-GitHubBot.ps1 configure` on each configured host to update the client rules.
+The controller can also update those rules with `-Setup --hosts` and the target names.
+
+```powershell
+./Install-GitHubBot.ps1 -WhatIf
+./Install-GitHubBot.ps1
+```
+
+Extract the Windows or Linux x86-64 executable from GitHub MCP Server 2.3.0 into the installation folder.
+The launcher checks the binary against the pinned hash before use.
+On Linux without a system CLI, place the [GitHub CLI 2.106.0](https://github.com/cli/cli/releases/tag/v2.106.0) Linux x86-64 binary there as `gh`.
+
+## Register and connect
+
+Run `./Invoke-GitHubBot.ps1 -Setup` on Windows. The browser opens the [GitHub registration form](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
+Create the app once. Install it on the owner account and select the repositories it needs.
+Set the reported bot ID in each profile and repeat setup. Setup reuses the app and key.
+If registration stops with `app.pending`, check the registration on GitHub before another attempt.
+Review the unused key before you remove the marker. Never register a second app to fix an access error.
+
+Setup adds a local MCP server named `github`, disables the personal GitHub tools and adds rules to the clients.
+It checks the installation login and tests CLI and MCP access. A single repository serves as a read test.
+Restart both clients after an update.
+
+## Use one identity at a time
+
+```powershell
+./Invoke-GitHubBot.ps1 gh whoami
+./Invoke-GitHubBot.ps1 gh pr list --json number,title --limit 5
+./Invoke-GitHubBot.ps1 gh --as example-owner whoami
+./Invoke-GitHubBot.ps1 gh whoami
+```
+
+For personal mode, sign in to the local GitHub CLI as the configured owner.
+Only an explicit request from the owner permits `--as` for that action. The launcher cannot inspect a chat.
+It checks the login before each command. On failure, stop. The MCP server always uses the app.
+Personal mode supports issue and pull request commands. For a discussion, use `discussion create` with
+`--repository-id`, `--category-id`, `--title` and `--body`. Personal mode refuses raw API calls and merges.
+
+For `pr create`, pass `--head` and an existing remote branch. Git transfers and signatures use separate credentials.
+A PR request does not change commit authors. The client rules give each new agent commit the bot name and email.
+Preserve existing authors and signing requirements. A request to use the personal account applies only to the named operation.
+
+## Keys and recovery
+
+Set `hosts` only on the controller. Each key in the map is an SSH alias or a local name for a WSL target.
+Set `hostname` and `user` to the exact remote values. For WSL, set `distribution` to the distribution name.
+Each host needs its own [private key](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps).
+Run the following commands on Windows with your target name and downloaded file.
+
+```powershell
+./Invoke-GitHubBot.ps1 -Setup --key buildhost "$HOME/Downloads/new-key.pem"
+./Invoke-GitHubBot.ps1 -Setup --check --hosts buildhost
+./Invoke-GitHubBot.ps1 status
+```
+
+Windows uses Credential Manager. Linux normally uses `systemd-creds --user`.
+Compare the public fingerprints before you revoke an old key. Keep the downloaded file until the checks pass.
+The host that holds a private key can request all permissions of the app installation. Protect host backups.
+
+For an older Linux host, see [Boot recovery](Vtilities%20-%20GitHub%20Boot%20Recovery.md).
+
+## Optional squash merge
+
+Only a request for full mode permits a merge. See [Merge and project access](Vtilities%20-%20GitHub%20Permissions.md).
+Run the [offline tests](Vtilities%20-%20Testing.md) after changes.
+
+## Rollback
+
+Install the previous trusted version with `-Update`. Keep the local profile, installation data and credential stores.
+To stop access, suspend the installation on GitHub. Remove the local server with `claude mcp remove github -s user`.
+Remove the matching server and app sections from the Codex configuration and the GitHub bot rules from both clients.
+Before you enable personal tools again, check the account that will publish future changes.

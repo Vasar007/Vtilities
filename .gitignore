@@ -12,6 +12,15 @@ Targets.json
 .env.*
 *.pem
 *.key
+*.cred
+*.cred.next
+GitHubBot.json
+host-keys.json
+installation.json
+app.pending
+Sources/GitHubBot/app.json
+Sources/GitHubBot/github-mcp-server*
+Sources/GitHubBot/gh
 __pycache__/
 *.py[cod]
 .venv/

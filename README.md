@@ -1,7 +1,7 @@
 # Vtilities
 
 Vtilities is a PowerShell 7 toolkit for Windows and Linux.
-Check or update Claude Code and Codex across machines, create ZIP files and convert videos with FFmpeg.
+Check or update Claude Code and Codex across machines, run GitHub commands as a bot, create ZIP files and convert videos with FFmpeg.
 
 ## Start here
 
@@ -26,6 +26,8 @@ See [Installation](Docs/Vtilities%20-%20Installation.md) to add WSL or SSH targe
 | `./Setup-AiCli.ps1` | Install a missing Codex client on a supported Linux target. |
 | `./Import-Vtilities.ps1` | Load the file, archive and video commands. |
 | `./Remove-Vtilities.ps1` | Unload the module from this session. |
+| `./Install-GitHubBot.ps1` | Install the [GitHub bot launcher](Docs/Vtilities%20-%20GitHub%20Bot.md) outside the checkout. |
+| `./Invoke-GitHubBot.ps1 gh whoami` | Check the GitHub App identity for this host. |
 
 ## Files and video
 
