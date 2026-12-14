@@ -1,7 +1,7 @@
 # GitHub bot for coding agents
 
 The launcher uses a GitHub App for the GitHub CLI and the local GitHub MCP server.
-A human can request a personal identity for one specific action. The next command uses the app again.
+The local profile selects the default author in the client rules: the app or the owner account.
 The launcher never changes the active CLI account or global Git configuration.
 
 ## Before installation
@@ -24,7 +24,8 @@ Do not place keys, credentials, downloaded programs or personal configuration in
 4. Set `connector_id` to the GitHub connector ID from the local Codex app list. This disables that personal connector in Codex.
 5. Set `install_dir` to a path relative to the home folder. Use the same relative path on each host.
 6. Set `bot_id` to the numeric ID of the bot user. For a new registration, omit it until setup reports the ID.
-7. Leave `merge_repos` and `release_repos` empty until you approve [merges or releases](#optional-squash-merge).
+7. Set `default_identity` to `bot` or `owner`. See [Choose the default identity](#choose-the-default-identity).
+8. Leave `merge_repos` and `release_repos` empty until you approve [merges or releases](#optional-squash-merge).
 
 Run the following commands in the checkout on each host. To update the installed Python files, add `-Update`.
 The installer preserves credentials and local data. The launcher runs the installed copy.
@@ -52,6 +53,39 @@ Setup adds a local MCP server named `github`, disables the personal GitHub tools
 It checks the installation login and tests CLI and MCP access. A single repository serves as a read test.
 Restart both clients after an update.
 
+## Choose the default identity
+
+The `default_identity` setting selects the rules that setup writes for Claude Code and Codex.
+It does not change the launcher commands. Without `--as`, `gh` in the launcher always uses the app.
+
+| Value | Default author in the client rules | Other author |
+| --- | --- | --- |
+| `bot` or no setting | The app, through the launcher and the local MCP server | The owner account, for one action that the owner requests |
+| `owner` | The owner account, through the plain GitHub CLI | The app, for work that the owner assigns to it |
+
+Each host reads its own profile. The controller does not copy this setting to a target.
+To change the default, edit the profile on that host. Then run `./Invoke-GitHubBot.ps1 configure` there and start new client sessions.
+The `status` action prints the default identity of the host.
+
+Setup replaces only the rules that it wrote for the current profile values. It keeps the other text of the file.
+If the file holds edited rules or a second copy, the command stops with "The GitHub instructions changed".
+Remove that text, then run `configure` again. Keep your own rules in a separate section with your own wording.
+
+### Owner default
+
+The rules tell an agent to publish as the owner with the plain GitHub CLI. Sign in to the CLI as the owner on each host.
+Before each write, the agent runs `gh api user --jq .login` and continues only on an exact match.
+On WSL without a local login, the rules select the Windows `gh.exe`. That program needs Windows paths for its file arguments.
+New commits keep the Git identity of the owner. The bot name and email apply only to a commit that the owner assigns to the bot.
+
+The launcher cannot check a plain CLI command. Review these limits before you select `owner`:
+
+- The personal login can do everything that the CLI token of the owner permits. `merge_repos`, `release_repos` and the command list of the launcher do not limit it.
+- The merge and release checks of the launcher do not run. The rules tell the agent to make the same checks first.
+- The local MCP server still uses the app. A write through MCP publishes as the bot.
+- A personal login can approve a pull request from the bot. The rules forbid each approval by an agent.
+- Setup still disables the personal GitHub connector in Codex and the GitHub plugin in Claude Code.
+
 ## Use one identity at a time
 
 ```powershell
@@ -61,15 +95,15 @@ Restart both clients after an update.
 ./Invoke-GitHubBot.ps1 gh whoami
 ```
 
-For personal mode, sign in to the local GitHub CLI as the configured owner.
-Only an explicit request from the owner permits `--as` for that action. The launcher cannot inspect a chat.
+For `--as`, sign in to the local GitHub CLI as the configured owner.
+With the bot default, only an explicit request from the owner permits `--as` for that action. The launcher cannot inspect a chat.
 It checks the login before each command. On failure, stop. The MCP server always uses the app.
-Personal mode supports issue and pull request commands. For a discussion, use `discussion create` with
-`--repository-id`, `--category-id`, `--title` and `--body`. Personal mode refuses raw API calls and merges.
+With `--as`, the launcher supports issue and pull request commands. For a discussion, use `discussion create` with
+`--repository-id`, `--category-id`, `--title` and `--body`. It refuses raw API calls and merges.
 
 For `pr create`, pass `--head` and an existing remote branch. Git transfers and signatures use separate credentials.
-A PR request does not change commit authors. The client rules give each new agent commit the bot name and email.
-Preserve existing authors and signing requirements. A request to use the personal account applies only to the named operation.
+A PR request does not change commit authors. With the bot default, the client rules give each new agent commit the bot name and email.
+Preserve existing authors and signing requirements. A request to use the other account applies only to the named operation.
 
 ## Keys and recovery
 
@@ -99,5 +133,5 @@ Run the [offline tests](Vtilities%20-%20Testing.md) after changes.
 
 Install the previous trusted version with `-Update`. Keep the local profile, installation data and credential stores.
 To stop access, suspend the installation on GitHub. Remove the local server with `claude mcp remove github -s user`.
-Remove the matching server and app sections from the Codex configuration and the GitHub bot rules from both clients.
+Remove the matching server and app sections from the Codex configuration and the generated GitHub rules from both clients.
 Before you enable personal tools again, check the account that will publish future changes.

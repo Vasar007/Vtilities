@@ -36,6 +36,8 @@ def validate(data):
     ):
         raise ValueError("Check approved_permissions in the controller profile.")
     field(data, "install_dir", r"(?:[.]?[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[.]?[A-Za-z0-9_][A-Za-z0-9_.-]*")
+    if "default_identity" in data:
+        field(data, "default_identity", r"bot|owner")
     if "kernel" in data:
         kernel = data["kernel"]
         field(kernel, "hostname", identifier)

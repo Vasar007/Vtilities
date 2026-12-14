@@ -15,6 +15,7 @@ The local MCP server manages its own installation tokens.
 The local profile uses two independent lists. Both start empty.
 Use exact repository names to limit an operation. To include current and future repositories of the configured owner, use `owner/*`.
 The launcher rejects other owners and partial name patterns. Each command targets one repository.
+Both lists limit the app only. With the [owner default](Vtilities%20-%20GitHub%20Bot.md#owner-default), an agent can also publish with the personal login.
 
 ```json
 {
