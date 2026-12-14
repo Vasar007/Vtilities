@@ -4,6 +4,8 @@
 
 Use PowerShell 7 with PSResourceGet, FFmpeg and ffprobe on PATH.
 Use Python 3.11 or later for the TOML tests.
+The [GitHub bot tests](Vtilities%20-%20GitHub%20Bot.md) use fake profiles, command results and API replies.
+They need no GitHub account, network access or private key.
 
 ```powershell
 ./Tests/Run.ps1

@@ -1,0 +1,21 @@
+[Unit]
+Description=Restore a GitHub App key in the user keyring
+Before=user@{{UID}}.service
+RequiresMountsFor={{HOME}}/{{INSTALL_DIR}}
+
+[Service]
+Type=oneshot
+User={{USER}}
+KeyringMode=shared
+LoadCredentialEncrypted=github-app-key:/etc/credstore.encrypted/{{CREDENTIAL}}
+ExecStart=/usr/bin/python3 -I -B {{HOME}}/{{INSTALL_DIR}}/bot.py restore
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

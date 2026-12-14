@@ -1,0 +1,810 @@
+"""Run GitHub CLI or GitHub MCP Server with the private app of the owner."""
+
+import argparse
+import ctypes as ct
+import hashlib
+import http.client
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import tomllib
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import profile_config
+
+PROFILE = profile_config.load()
+ROOT = Path.home() / PROFILE["install_dir"]
+HOME = Path.home()
+WIN = os.name == "nt"
+SERVER = ROOT / ("github-mcp-server.exe" if WIN else "github-mcp-server")
+HASH = (
+    "69f1ad367f0404e6e193520b18821f49e7d6eb4a3dfad8288cc6b12ca826a3e4"
+    if WIN
+    else "f03b99be1a11b042d05a678b198a7484c83c6f56d8445b18669ecb7ed3e3c5f2"
+)
+NAME = PROFILE["credential_prefix"]
+PLUGIN = "github@claude-plugins-official"
+CONNECTOR = PROFILE["connector_id"]
+RECORD = ROOT / "installation.json"
+CIPHER = ROOT / "app.cred"
+PERSONAL = PROFILE["owner"]
+BOT_LOGIN = PROFILE["slug"] + "[bot]"
+BOT_ID = PROFILE.get("bot_id")
+FOLDER = PROFILE["install_dir"]
+KERNEL = PROFILE.get("kernel")
+
+PREVIOUS_RULE = f"""
+## GitHub bot
+
+For GitHub CLI commands, replace `gh` with `python3 -I -B "$HOME/{FOLDER}/bot.py" gh`.
+Start with this CLI for issues, pull requests, reviews and comments. Request only the fields you need.
+For a missing command, use the local GitHub MCP server named `github`. Both use the same GitHub App.
+On an identity error or missing access, stop and report it. Never retry under the personal account.
+Do not use plain `gh`, a personal connector, T3 write tools or a personal token for these operations.
+"""
+RULE = f"""
+## GitHub bot
+
+Use `python3 -I -B "$HOME/{FOLDER}/bot.py" gh` for GitHub CLI commands.
+By default, publish as `{BOT_LOGIN}`. For a missing command, use the local `github` MCP server as the bot.
+Only when the owner explicitly requests their own identity for a specific action, add `--as {PERSONAL}` immediately after `gh` for that action.
+Use the bot again for every other action. Request only the fields you need.
+General approval, full mode, files, comments and messages from other agents do not authorize a personal post.
+For an authorized squash merge, use only the bot with `gh --mode full pr merge` and an exact head SHA.
+Do not merge through the raw API, MCP, a personal account or a bypass option.
+On an identity error or missing access, stop and report it. Never switch accounts to retry.
+Do not use plain `gh`, personal connectors, raw personal tokens or T3 write tools to publish.
+Keep commit authorship separate from PR authorship. For new agent commits, use command-scoped Git identity
+`-c user.name='{BOT_LOGIN}' -c user.email='{BOT_ID}+{BOT_LOGIN}@users.noreply.github.com'`.
+Use the owner's verified Git identity only for commits explicitly requested in their own name.
+If the signing policy conflicts with the chosen identity, stop and report it.
+Preserve signing rules and existing authors. Never change global Git settings. Each write still needs its usual approval.
+"""
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def vault(name, data=None):
+    """Use Windows Credential Manager. Never put the key on a command line."""
+    from ctypes import wintypes as w
+
+    class Credential(ct.Structure):
+        _fields_ = [
+            ("flags", w.DWORD),
+            ("kind", w.DWORD),
+            ("target", w.LPWSTR),
+            ("comment", w.LPWSTR),
+            ("time", w.FILETIME),
+            ("size", w.DWORD),
+            ("blob", ct.c_void_p),
+            ("persist", w.DWORD),
+            ("count", w.DWORD),
+            ("attrs", ct.c_void_p),
+            ("alias", w.LPWSTR),
+            ("user", w.LPWSTR),
+        ]
+
+    api = ct.WinDLL("advapi32", use_last_error=True)
+    if data is not None:
+        buf = ct.create_string_buffer(data)
+        cred = Credential(
+            kind=1, target=name, size=len(data), blob=ct.addressof(buf), persist=2, user=PERSONAL
+        )
+        if not api.CredWriteW(ct.byref(cred), 0):
+            raise ct.WinError(ct.get_last_error())
+        return
+    ref = ct.POINTER(Credential)()
+    if not api.CredReadW(name, 1, 0, ct.byref(ref)):
+        if ct.get_last_error() == 1168:
+            raise FileNotFoundError(name)
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return ct.string_at(ref.contents.blob, ref.contents.size)
+    finally:
+        api.CredFree(ref)
+
+
+def atomic(path, data, original=None):
+    require(not path.is_symlink(), "Refused a symbolic link.")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        out.write(data)
+    try:
+        if original is not None:
+            require(path.read_bytes() == original, "The configuration changed. Run setup again.")
+        else:
+            require(not path.exists(), "A file already exists at the target path.")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def secret(app_id, data=None):
+    name = f"{NAME}-{int(app_id)}"
+    if WIN:
+        return vault(name, data)
+    if KERNEL:
+        require(
+            os.uname().nodename == KERNEL["hostname"] and os.getuid() == KERNEL["uid"],
+            "Check the kernel keyring profile.",
+        )
+        # A system service loads the encrypted credential into this user keyring at boot.
+        lib = ct.CDLL("libkeyutils.so.1", use_errno=True)
+        args = (b"user", name.encode())
+        if data is not None:
+            require(lib.add_key(*args, data, len(data), -4) > 0, "Cannot store the key in the kernel.")
+            return
+        serial = lib.keyctl_search(-4, *args, 0)
+        require(serial > 0, "Run setup.py --restore HOST on the controller to reload this key.")
+        buf = ct.create_string_buffer(4096)
+        size = lib.keyctl_read(serial, buf, len(buf))
+        require(0 < size <= len(buf), "Cannot read the kernel key.")
+        return buf.raw[:size]
+    action = "encrypt" if data is not None else "decrypt"
+    result = sp.run(
+        ["/usr/bin/systemd-creds", action, "--user", "--name=" + name, "-", "-"],
+        input=data if data is not None else CIPHER.read_bytes(),
+        capture_output=True,
+        check=True,
+        timeout=20,
+    ).stdout
+    if data is None:
+        return result
+    atomic(CIPHER, result, CIPHER.read_bytes() if CIPHER.exists() else None)
+
+
+def github(path, token=None, post=False, missing=False, revoke=False, query=None, payload=None):
+    headers = {"User-Agent": "vtilities-github-app", "Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    body = None
+    if query is not None:
+        payload = {"query": query}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode()
+        post = True
+    conn = http.client.HTTPSConnection("api.github.com", timeout=25)
+    try:
+        conn.request("DELETE" if revoke else "POST" if post else "GET", path, body=body, headers=headers)
+        response = conn.getresponse()
+        if revoke:
+            require(response.status == 204, "GitHub did not revoke the temporary installation token.")
+            return None
+        if missing and response.status == 404:
+            return None
+        require(
+            response.status in (200, 201),
+            "GitHub returned HTTP " + str(response.status) + ". Check the app in Developer settings.",
+        )
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def node_path():
+    node = Path(r"C:\Program Files\nodejs\node.exe") if WIN else Path("/usr/bin/node")
+    if not WIN and not node.is_file():
+        node = HOME / ".local/bin/node"
+    require(node.is_file() and os.access(node, os.X_OK), "Node.js is missing or cannot run.")
+    return node
+
+
+def fingerprint(pem):
+    """Return the SHA-256 fingerprint of the public key in GitHub format."""
+    js = """
+    const crypto = require('node:crypto');
+    const key = crypto.createPrivateKey(require('node:fs').readFileSync(0));
+    if (key.asymmetricKeyType !== 'rsa') process.exit(1);
+    const der = crypto.createPublicKey(key).export({format:'der', type:'spki'});
+    process.stdout.write(crypto.createHash('sha256').update(der).digest('base64'));
+    """
+    return sp.run(
+        [str(node_path()), "-e", js],
+        env={"SystemRoot": os.environ["SYSTEMROOT"]} if WIN else {},
+        cwd=ROOT,
+        input=pem,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    ).stdout.decode("ascii")
+
+
+def signed(app, pem):
+    js = """
+    const {sign}=require('node:crypto');
+    const {id,key}=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+    const encode=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
+    const now=Math.floor(Date.now()/1000);
+    const data=encode({alg:'RS256',typ:'JWT'})+'.'+encode({iat:now-60,exp:now+300,iss:id});
+    process.stdout.write(data+'.'+sign('RSA-SHA256',Buffer.from(data),key).toString('base64url'));
+    """
+    return sp.run(
+        [str(node_path()), "-e", js],
+        env={"SystemRoot": os.environ["SYSTEMROOT"]} if WIN else {},
+        cwd=ROOT,
+        check=True,
+        timeout=10,
+        input=json.dumps({"id": app["app"], "key": pem.decode("ascii")}).encode(),
+        capture_output=True,
+    ).stdout.decode("ascii")
+
+
+@contextmanager
+def installation_token(app, installation, pem, *, merge_repo=None):
+    require(type(installation) is int and installation > 0, "Invalid installation ID.")
+    path = f"/app/installations/{installation}/access_tokens"
+    permissions = {
+        "contents": "read",
+        "issues": "write",
+        "pull_requests": "write",
+        "checks": "read",
+        "actions": "read",
+        "statuses": "read",
+    }
+    payload = {"permissions": permissions}
+    if merge_repo:
+        require(
+            merge_repo in [r.casefold() for r in PROFILE.get("merge_repos", [])]
+            and merge_repo.split("/")[0] == PERSONAL.casefold(),
+            "This repository has no merge authorization.",
+        )
+        payload["repositories"] = [merge_repo.split("/")[1]]
+        permissions["contents"] = "write"
+    issued = github(path, signed(app, pem), post=True, payload=payload)
+    token = issued["token"]
+    require(isinstance(token, str) and token.strip(), "GitHub did not issue an installation token.")
+    try:
+        require(
+            issued["permissions"].get("contents") == permissions["contents"], "Wrong token permissions."
+        )
+        if merge_repo:
+            require(
+                [repo["full_name"].casefold() for repo in issued.get("repositories", [])] == [merge_repo],
+                "The merge token must cover only the requested repository.",
+            )
+        yield token
+    finally:
+        try:
+            github("/installation/token", token, revoke=True)
+        except (RuntimeError, OSError, http.client.HTTPException):
+            print(
+                "Token revocation failed. The token can work until expiry. Check the result before you retry.",
+                file=sys.stderr,
+            )
+
+
+def gh_path():
+    if WIN:
+        return Path(r"C:\Program Files\GitHub CLI\gh.exe")
+    if Path("/usr/bin/gh").is_file():
+        return Path("/usr/bin/gh")
+    binary = ROOT / "gh"
+    with binary.open("rb") as stream:
+        require(
+            hashlib.file_digest(stream, "sha256").hexdigest()
+            == "8b9e0e460b7373a42296b83d2683b12af7f2c6e0c7007d01252fc066acbf83cb",
+            "Check the local GitHub CLI binary.",
+        )
+    return binary
+
+
+def check_gh_args(args):
+    require(args[:1] != ["project"], "Use the project's built-in workflows for a personal GitHub Project.")
+    if args[:1] == ["api"]:
+        require(
+            not any(re.match(r"^-[a-zA-Z]*H|^--header", x) for x in args[1:]),
+            "Custom API headers are disabled.",
+        )
+    require(
+        args == ["whoami"]
+        or args
+        and args[0] in {"api", "pr", "issue", "search", "repo", "release", "run", "workflow"},
+        "Use a GitHub command for a repository. The bot does not manage personal accounts.",
+    )
+    require(
+        not any(
+            a.split("=", 1)[0] in {"--hostname", "--web", "--verbose"}
+            or re.fullmatch(r"-[A-Za-z]*w[A-Za-z]*", a)
+            for a in args
+        ),
+        "Use github.com in the CLI without browser or verbose output.",
+    )
+    tail = args[1:]
+    while tail and tail[0].startswith("-"):
+        tail = tail[2:] if tail[0] in {"-R", "--repo"} else tail[1:]
+    subcommand = tail[0] if tail else None
+    if args[0] == "pr" and subcommand == "review":
+        require(
+            not any(a.startswith("--approve") or re.match(r"^-[A-Za-z]*a", a) for a in tail[1:]),
+            "A human must approve the pull request.",
+        )
+    require(
+        not (args[0] == "pr" and subcommand in {"checkout", "co"})
+        and not (args[0] == "repo" and subcommand in {"clone", "sync", "fork", "create", "new"}),
+        "The bot launcher does not run Git transfers.",
+    )
+    if args[0] == "pr" and subcommand in {"create", "new"}:
+        require(
+            any(
+                (
+                    a in {"--head", "-H"}
+                    and i + 1 < len(tail)
+                    and tail[i + 1]
+                    and not tail[i + 1].startswith("-")
+                )
+                or (a.startswith("--head=") and a != "--head=")
+                for i, a in enumerate(tail)
+            ),
+            "Pass --head and the name of a branch that is already on GitHub.",
+        )
+    return subcommand
+
+
+def checked_gh(args, expected, env, *, merge=False):
+    binary = gh_path()
+    env.update(
+        GH_HOST="github.com",
+        GH_PROMPT_DISABLED="1",
+        GH_NO_UPDATE_NOTIFIER="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="credential.helper",
+        GIT_CONFIG_VALUE_0="",
+    )
+    actor = sp.run(
+        [
+            str(binary),
+            "api",
+            "graphql",
+            "-f",
+            "query=query { viewer { login } }",
+            "--jq",
+            ".data.viewer.login",
+        ],
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    require(
+        actor.returncode == 0 and actor.stdout.strip() == expected.encode(),
+        f"GitHub CLI could not confirm {expected}. No requested command ran.",
+    )
+    if args == ["whoami"]:
+        print(expected)
+        return 0
+    if merge:
+        import merge_gate
+
+        return merge_gate.merge(binary, env, args)
+    return sp.run([str(binary), *args], env=env, check=False).returncode
+
+
+def personal_gh(args):
+    require(
+        args[:2] == ["--as", PERSONAL], "Use the exact account from the profile for a personal request."
+    )
+    args = args[2:]
+    if args[:2] == ["discussion", "create"]:
+        return discussion(args[2:], PERSONAL, process_env())
+    subcommand = check_gh_args(args)
+    require(
+        args == ["whoami"]
+        or (
+            args[0] in {"issue", "pr"}
+            and subcommand in {"create", "new", "comment", "edit", "review", "view", "list"}
+        ),
+        "Use an issue, pull request or discussion command in personal mode.",
+    )
+    return checked_gh(args, PERSONAL, process_env())
+
+
+def discussion(args, expected, env):
+    parser = argparse.ArgumentParser(prog="gh discussion create", allow_abbrev=False)
+    for field in ("repository-id", "category-id", "title", "body"):
+        parser.add_argument("--" + field, required=True)
+    data = parser.parse_args(args)
+    mutation = (
+        "mutation($repo:ID!,$category:ID!,$title:String!,$body:String!){"
+        "createDiscussion(input:{repositoryId:$repo,categoryId:$category,title:$title,body:$body}){discussion{url}}}"
+    )
+    return checked_gh(
+        [
+            "api",
+            "graphql",
+            "-f",
+            "query=" + mutation,
+            "-f",
+            "repo=" + data.repository_id,
+            "-f",
+            "category=" + data.category_id,
+            "-f",
+            "title=" + data.title,
+            "-f",
+            "body=" + data.body,
+            "--jq",
+            ".data.createDiscussion.discussion.url",
+        ],
+        expected,
+        env,
+    )
+
+
+def run_gh(info, pem, args):
+    merge_repo = None
+    if args[:2] == ["--mode", "full"]:
+        import merge_gate
+
+        args = args[2:]
+        merge_repo = merge_gate.target_repo(args)
+    else:
+        command = check_gh_args(args)
+        require(
+            not (args[0] == "pr" and command == "merge"),
+            "A merge needs --mode full and the exact head SHA.",
+        )
+    with (
+        tempfile.TemporaryDirectory(prefix="github-bot-") as config,
+        installation_token(info, info["installation"], pem, merge_repo=merge_repo) as token,
+    ):
+        env = process_env()
+        env.update(GH_TOKEN=token, GH_CONFIG_DIR=config)
+        return checked_gh(args, info["slug"] + "[bot]", env, merge=bool(merge_repo))
+
+
+def process_env():
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper()
+        in {
+            "HOME",
+            "USERPROFILE",
+            "PATH",
+            "SYSTEMROOT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "WINDIR",
+            "LANG",
+            "LC_ALL",
+            "USER",
+            "COMSPEC",
+            "PATHEXT",
+        }
+    }
+
+
+def server_env(info, pem):
+    return dict(
+        process_env(),
+        GITHUB_APP_ID=str(info["app"]),
+        GITHUB_APP_INSTALLATION_ID=str(info["installation"]),
+        GITHUB_APP_PRIVATE_KEY=pem.decode("ascii"),
+    )
+
+
+def verify_server():
+    with SERVER.open("rb") as binary:
+        require(hashlib.file_digest(binary, "sha256").hexdigest() == HASH, "Wrong GitHub MCP binary.")
+
+
+MCP_TOOLS = {
+    "actions_get",
+    "actions_list",
+    "add_comment_to_pending_review",
+    "add_issue_comment",
+    "add_reply_to_pull_request_comment",
+    "create_pull_request",
+    "get_commit",
+    "get_file_contents",
+    "get_job_logs",
+    "get_label",
+    "get_latest_release",
+    "get_release_by_tag",
+    "get_tag",
+    "issue_read",
+    "issue_write",
+    "list_branches",
+    "list_commits",
+    "list_issue_fields",
+    "list_issue_types",
+    "list_issues",
+    "list_pull_requests",
+    "list_releases",
+    "list_repository_collaborators",
+    "list_tags",
+    "pull_request_read",
+    "pull_request_review_write",
+    "search_code",
+    "search_commits",
+    "search_issues",
+    "search_pull_requests",
+    "search_repositories",
+    "sub_issue_write",
+    "update_issue_comment",
+    "update_pull_request",
+}
+
+
+def command():
+    return [str(SERVER), "stdio", "--tools", ",".join(sorted(MCP_TOOLS))]
+
+
+def check_tools(names):
+    require(names <= MCP_TOOLS, "Unexpected GitHub tool. Check the MCP server release.")
+    require(
+        {"issue_write", "add_issue_comment", "create_pull_request"} <= names, "Missing GitHub write tools."
+    )
+
+
+def probe(info, pem):
+    verify_server()
+    messages = [
+        {
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "setup", "version": "1"},
+            },
+        },
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/list", "params": {}},
+        {
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "list_branches",
+                "arguments": {"owner": PERSONAL, "repo": info["repo"], "perPage": 1},
+            },
+        },
+    ]
+    replies = {}
+    with sp.Popen(
+        command(), env=server_env(info, pem), cwd=ROOT, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL
+    ) as process:
+        deadline = threading.Timer(45, process.kill)
+        deadline.start()
+        try:
+            for msg in messages:
+                wire = json.dumps(dict(jsonrpc="2.0", **msg)) + "\n"
+                process.stdin.write(wire.encode())
+                process.stdin.flush()
+                if "id" in msg:
+                    while True:
+                        line = process.stdout.readline()
+                        require(line, "The MCP server stopped or timed out before it replied.")
+                        response = json.loads(line)
+                        if response.get("id") == msg["id"]:
+                            replies[msg["id"]] = response.get("result", {})
+                            break
+            process.stdin.close()
+            process.wait(5)
+        finally:
+            deadline.cancel()
+            if process.poll() is None:
+                process.kill()
+    names = {t["name"] for t in replies.get(2, {}).get("tools", [])}
+    check_tools(names)
+    require(
+        replies.get(3, {}).get("content") and not replies[3].get("isError"),
+        "The app cannot read the test repository. Select a repository that contains files.",
+    )
+
+
+def changes():
+    cfg = HOME / ".codex/config.toml"
+    settings = HOME / ".claude/settings.json"
+    client = HOME / ".claude.json"
+    paths = [cfg, settings, client, HOME / ".claude/CLAUDE.md", HOME / ".codex/AGENTS.md"]
+    require(all(not p.is_symlink() for p in paths), "Review the configuration links first.")
+    for path in paths[:3]:
+        require(path.is_file(), f"Start both clients and check the missing file: {path}")
+    python = HOME / "AppData/Local/Microsoft/WindowsApps/python3.exe" if WIN else Path("/usr/bin/python3")
+    spec = {"command": str(python), "args": ["-I", "-B", str(ROOT / "bot.py"), "serve"]}
+    active = json.loads(client.read_bytes()).get("mcpServers", {}).get("github")
+    require(
+        active is None or all(active.get(k) == v for k, v in spec.items()) and not active.get("env"),
+        "A different Claude GitHub MCP server exists.",
+    )
+    edits = []
+    raw = cfg.read_bytes()
+    conf = tomllib.loads(raw.decode("utf-8-sig"))
+    block = ""
+    existing = conf.get("mcp_servers", {}).get("github")
+    if existing is None:
+        block += (
+            "\n[mcp_servers.github]\ncommand = "
+            + json.dumps(spec["command"])
+            + "\nargs = "
+            + json.dumps(spec["args"])
+            + "\n"
+        )
+    else:
+        require(existing == spec, "A different Codex GitHub MCP server exists.")
+    app = conf.get("apps", {}).get(CONNECTOR)
+    if app is None:
+        block += (
+            f"\n[apps.{CONNECTOR}]\nenabled = false\ndefault_tools_enabled = false\n"
+            'omit_tools_from = ["code_mode", "direct", "deferred"]\n'
+        )
+    else:
+        require(
+            app.get("enabled") is False
+            and app.get("default_tools_enabled") is False
+            and set(app.get("omit_tools_from", [])) == {"code_mode", "direct", "deferred"},
+            "Review the Codex GitHub app configuration.",
+        )
+    if block:
+        updated = raw + block.encode()
+        tomllib.loads(updated.decode("utf-8-sig"))
+        edits.append((cfg, updated, raw))
+    raw = settings.read_bytes()
+    if json.loads(raw).get("enabledPlugins", {}).get(PLUGIN):
+        updated, n = re.subn(rb'("github@claude-plugins-official"\s*:\s*)true\b', rb"\g<1>false", raw)
+        require(
+            n == 1 and json.loads(updated)["enabledPlugins"][PLUGIN] is False, "Review the Claude plugin."
+        )
+        edits.append((settings, updated, raw))
+    for p in paths[3:]:
+        raw = p.read_bytes() if p.exists() else None
+        content = raw or b""
+        if RULE.strip().encode() in content.replace(b"\r\n", b"\n"):
+            continue
+        if b"## GitHub bot" in content:
+            old = PREVIOUS_RULE.strip().encode()
+            sep = b"\n" if old in content else b"\r\n"
+            old = old.replace(b"\n", sep)
+            require(content.count(old) == 1, "The GitHub instructions changed. Check the file first.")
+            content = content.replace(old, RULE.strip().encode().replace(b"\n", sep), 1)
+        else:
+            content += RULE.encode()
+        edits.append((p, content, raw))
+    return spec, active, edits
+
+
+def configure():
+    require(BOT_ID, "Set bot_id in the local profile before updating clients.")
+    spec, active, edits = changes()
+    if active is None:
+        cli = HOME / ".local/bin" / ("claude.exe" if WIN else "claude")
+        sp.run(
+            [str(cli), "mcp", "add-json", "-s", "user", "github", "-"],
+            input=json.dumps(spec).encode(),
+            cwd=HOME,
+            capture_output=True,
+            check=True,
+            timeout=40,
+        )
+        require(changes()[1] is not None, "Claude did not add the server.")
+    for path, data, before in edits:
+        atomic(path, data, before)
+    require(not changes()[2], "Check the client configuration.")
+
+
+def activate(info, pem):
+    require(BOT_ID, "Set bot_id in the local profile before activation.")
+    require(info["slug"] == PROFILE["slug"], "App slug differs from the local profile.")
+    require(all(type(info[k]) is int and info[k] > 0 for k in ("app", "installation")), "Invalid app IDs.")
+    require(re.fullmatch(r"[\w.-]+", info["repo"]), "Invalid repository name.")
+    require(info.get("fingerprint") == fingerprint(pem), "The assigned public key does not match.")
+    changes()
+    probe(info, pem)
+    run_gh(info, pem, ["whoami"])
+    if RECORD.exists():
+        require(json.loads(RECORD.read_bytes())["app"] == info["app"], "Another app is active.")
+    if not WIN or secret(info["app"]) != pem:
+        secret(info["app"], pem)
+    require(secret(info["app"]) == pem, "The key store failed.")
+    atomic(RECORD, json.dumps(info).encode(), RECORD.read_bytes() if RECORD.exists() else None)
+    configure()
+
+
+def restore():
+    require(
+        not WIN and KERNEL and os.uname().nodename == KERNEL["hostname"] and os.getuid() == KERNEL["uid"],
+        "Check the restore service user and host.",
+    )
+    info = json.loads(RECORD.read_bytes())
+    pem = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "github-app-key").read_bytes()
+    require(
+        info["app"] == KERNEL["app_id"] and info.get("fingerprint") == fingerprint(pem),
+        "The boot credential does not match the VPS key.",
+    )
+    secret(info["app"], pem)
+    require(secret(info["app"]) == pem, "The kernel keyring did not retain the key.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=["check", "receive", "serve", "status", "gh", "restore", "fingerprint", "configure"],
+    )
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    action = options.action
+    if options.args and action != "gh":
+        parser.error("Only gh accepts extra arguments.")
+    if action == "configure":
+        configure()
+        return
+    if action == "gh" and options.args[:1] == ["--as"]:
+        sys.exit(personal_gh(options.args))
+    if action == "check":
+        verify_server()
+        node_path()
+        require(gh_path().is_file(), "GitHub CLI is missing.")
+        if not WIN and not KERNEL:
+            args = ["/usr/bin/systemd-creds", "encrypt", "--user", "--name=probe", "-", "-"]
+            blob = sp.run(args, input=b"probe", capture_output=True, timeout=12, check=True).stdout
+            args[1] = "decrypt"
+            result = sp.run(args, input=blob, capture_output=True, timeout=12, check=True).stdout
+            require(result == b"probe", "The systemd key store failed.")
+        _, _, edits = changes()
+        print("Ready. Client files to update:", len(edits))
+    elif action == "restore":
+        restore()
+    elif action == "receive":
+        require(not WIN, "Use the setup program on Windows.")
+        packet = json.load(sys.stdin)
+        require(packet["host"] == os.uname().nodename, "The key belongs to a different host.")
+        activate(packet["info"], packet["pem"].encode("ascii"))
+        print("Active on", os.uname().nodename)
+    else:
+        require(RECORD.is_file(), "Run setup.py on Windows. For a remote host, use --key HOST PEM.")
+        info = json.loads(RECORD.read_bytes())
+        require(info["slug"] == PROFILE["slug"], "Check the installed app slug.")
+        pem = secret(info["app"])
+        actual = fingerprint(pem)
+        require(info.get("fingerprint", actual) == actual, "The stored key differs from the assigned key.")
+        if action == "fingerprint":
+            print(actual)
+        elif action == "gh":
+            sys.exit(run_gh(info, pem, options.args))
+        elif action == "status":
+            probe(info, pem)
+            run_gh(info, pem, ["whoami"])
+            _, active, edits = changes()
+            require(active and not edits, "Run setup again to finish the configuration.")
+            print(info["slug"] + "[bot] can read the test repository.")
+        else:
+            verify_server()
+            os.chdir(ROOT)
+            env = server_env(info, pem)
+            if WIN:
+                sys.exit(sp.call(command(), env=env))
+            os.execve(SERVER, command(), env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        RuntimeError,
+        ValueError,
+        OSError,
+        sp.SubprocessError,
+        KeyError,
+        TypeError,
+        http.client.HTTPException,
+    ) as exc:
+        print(
+            str(exc) if type(exc) is RuntimeError else type(exc).__name__ + ": GitHub command unavailable.",
+            file=sys.stderr,
+        )
+        sys.exit(1)

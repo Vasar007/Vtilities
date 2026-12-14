@@ -1,0 +1,11 @@
+{
+    "owner": "example-owner",
+    "slug": "example-agent",
+    "app_name": "Example Agent",
+    "bot_id": 12345,
+    "credential_prefix": "Example-Agent",
+    "connector_id": "connector_example",
+    "install_dir": ".local/share/example-tools/github-bot",
+    "merge_repos": [],
+    "hosts": {}
+}
