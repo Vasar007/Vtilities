@@ -86,6 +86,24 @@ The launcher cannot check a plain CLI command. Review these limits before you se
 - A personal login can approve a pull request from the bot. The rules forbid each approval by an agent.
 - Setup still disables the personal GitHub connector in Codex and the GitHub plugin in Claude Code.
 
+## Test the bot login
+
+Some clients use the exit code of `gh auth status` to choose between the CLI and MCP.
+For the bot, run this command from the checkout.
+
+```powershell
+./Invoke-GitHubBot.ps1 gh auth status --active --hostname github.com
+```
+
+The launcher treats this command as `gh whoami`. It asks GitHub for the login and compares it with the expected bot.
+On a match, it prints only the login and exits with code 0. On failure, stop. Never switch accounts.
+Both flags are optional and can appear in either order. Use the long names and a space before the host.
+The launcher rejects other hosts, extra flags and other `auth` commands.
+It never forwards this command to the GitHub CLI account manager.
+
+For personal work, run the ordinary GitHub CLI sign-in test outside the launcher. This test does not support `--as`.
+Do not use the bot MCP server as a fallback for a personal command.
+
 ## Use one identity at a time
 
 ```powershell

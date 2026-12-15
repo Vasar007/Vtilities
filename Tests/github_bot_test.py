@@ -88,6 +88,74 @@ class LauncherTest(unittest.TestCase):
             self.assertNotIn("GITHUB_TOKEN", env)
             self.assertNotIn("GH_DEBUG", env)
 
+    def test_auth_status_checks_the_bot_without_forwarding_auth(self):
+        info = {**self.info, "app": 1, "fingerprint": "fp"}
+        self.bot.RECORD.parent.mkdir(parents=True, exist_ok=True)
+        self.bot.RECORD.write_text(json.dumps(info))
+        for flags in (
+            [],
+            ["--active"],
+            ["--hostname", "github.com"],
+            ["--active", "--hostname", "github.com"],
+            ["--hostname", "github.com", "--active"],
+        ):
+            self.calls.clear()
+            with (
+                self.subTest(flags=flags),
+                patch.object(sys, "argv", ["bot.py", "gh", "auth", "status", *flags]),
+                patch.object(self.bot, "secret", return_value=b"dummy"),
+                patch.object(self.bot, "fingerprint", return_value="fp"),
+                patch.object(self.bot, "installation_token", return_value=nullcontext("mock-app")) as mint,
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                with self.assertRaises(SystemExit) as result:
+                    self.bot.main()
+                self.assertEqual(result.exception.code, 0)
+                self.assertEqual(output.getvalue(), self.bot.BOT_LOGIN + "\n")
+                mint.assert_called_once_with(info, 5, b"dummy", merge_repo=None)
+                [(command, env)] = self.calls
+                self.assertIn(".data.viewer.login", command)
+                self.assertEqual(env["GH_TOKEN"], "mock-app")
+
+    def test_auth_status_rejects_a_wrong_login_and_a_failed_query(self):
+        for code, login in ((0, self.bot.PERSONAL), (1, self.bot.BOT_LOGIN)):
+            self.proc.reset_mock()
+            self.proc.side_effect = None
+            self.proc.return_value = subprocess.CompletedProcess([], code, login.encode())
+            with (
+                self.subTest(code=code),
+                patch.object(self.bot, "installation_token", return_value=nullcontext("mock-app")),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "could not confirm"):
+                    self.bot.run_gh(self.info, b"dummy", ["auth", "status"])
+                self.proc.assert_called_once()
+                self.assertEqual(output.getvalue(), "")
+
+    def test_auth_status_does_not_enable_other_auth_commands_or_flags(self):
+        with patch.object(self.bot, "installation_token") as mint:
+            for tail in (
+                ["token"],
+                ["login"],
+                ["logout"],
+                ["switch"],
+                ["refresh"],
+                ["setup-git"],
+                ["status", "--show-token"],
+                ["status", "-t"],
+                ["status", "--json", "hosts"],
+                ["status", "--hostname", "example.org"],
+                ["status", "--active", "--hostname=github.com"],
+                ["status", "-h", "github.com"],
+                ["status", "-a"],
+                ["status", "--active", "--active"],
+                ["status", "--active", "--hostname", "github.com", "--show-token"],
+            ):
+                with self.subTest(tail=tail), self.assertRaises(RuntimeError):
+                    self.bot.run_gh(self.info, b"dummy", ["auth", *tail])
+            mint.assert_not_called()
+        self.proc.assert_not_called()
+
     def test_wrong_actor_stops_before_requested_command(self):
         self.viewer = "unrelated-user"
         with self.assertRaises(RuntimeError):
@@ -110,6 +178,7 @@ class LauncherTest(unittest.TestCase):
             ["--as", owner, "pr", "merge", "3"],
             ["--as", owner, "pr", "new", "-fw"],
             ["--as", owner, "auth", "token"],
+            ["--as", owner, "auth", "status"],
             ["--as", owner, "--mode", "full", "pr", "merge", "3"],
         ):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
