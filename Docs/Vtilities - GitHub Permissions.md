@@ -3,16 +3,25 @@
 ## Default access
 
 The launcher uses an installation token for the app. It checks the login and requests revocation after each CLI command.
-The local MCP server manages its own installation tokens.
+The default MCP session manages its own installation tokens.
 
 | Repository permission | Access |
 | --- | --- |
 | Issues and pull requests | Read and write |
 | Contents, checks, actions, commit statuses and metadata | Read |
 
+## External access
+
+The optional [external repository list](Vtilities%20-%20GitHub%20Bot.md#external-repositories) applies to ordinary bot commands and explicit MCP sessions.
+For each external target, the launcher asks GitHub for the installation on that repository.
+It compares the app ID, slug and account, then requests the permissions above for that repository alone.
+If the token covers another repository or grants extra permissions, the launcher refuses to use it.
+The launcher requests revocation when the command or session ends.
+External access grants no permission to merge or publish releases.
+
 ## Choose repositories
 
-The local profile uses two independent lists. Both start empty.
+For merges and releases, the local profile uses two independent lists. Both start empty.
 Use exact repository names to limit an operation. To include current and future repositories of the configured owner, use `owner/*`.
 The launcher rejects other owners and partial name patterns. Each command targets one repository.
 Both lists limit the app only. With the [owner default](Vtilities%20-%20GitHub%20Bot.md#owner-default), an agent can also publish with the personal login.

@@ -17,6 +17,15 @@ def positive(obj, name):
         raise ValueError(f"Expected a positive integer for {name}")
 
 
+def repository_name(value, *, allow_pattern=False):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/(?:[A-Za-z0-9_.-]+|\*)", value):
+        raise ValueError("Expected owner/repository.")
+    name = value.split("/")[1]
+    if name in (".", "..") or (name == "*" and not allow_pattern):
+        raise ValueError("Use a repository name or an explicit owner/* rule.")
+    return value.casefold()
+
+
 def validate(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
@@ -43,16 +52,17 @@ def validate(data):
         field(kernel, "hostname", identifier)
         positive(kernel, "uid")
         positive(kernel, "app_id")
-    for policy in ("merge_repos", "release_repos"):
+    for policy in ("merge_repos", "release_repos", "external_repos"):
         repos = data.get(policy, [])
-        if not isinstance(repos, list) or any(
-            not isinstance(value, str)
-            or not re.fullmatch(login + r"/(?:[A-Za-z0-9_.-]+|\*)", value)
-            or value.split("/")[0].casefold() != data["owner"].casefold()
-            or value.split("/")[1] in (".", "..")
-            for value in repos
-        ):
-            raise ValueError(f"Use owner/repository or owner/* for the configured owner in {policy}.")
+        if not isinstance(repos, list):
+            raise ValueError(f"Expected a repository list in {policy}.")
+        for value in repos:
+            owner = repository_name(value, allow_pattern=True).split("/")[0]
+            local = owner == data["owner"].casefold()
+            if policy == "external_repos" and local:
+                raise ValueError("Use external_repos only for other accounts.")
+            if policy != "external_repos" and not local:
+                raise ValueError(f"Use only the configured owner in {policy}.")
     targets = data.get("hosts", {})
     if not isinstance(targets, dict):
         raise ValueError("Expected a host map")

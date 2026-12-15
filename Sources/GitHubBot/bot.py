@@ -279,7 +279,7 @@ def signed(app, pem):
 
 
 @contextmanager
-def installation_token(app, installation, pem, *, merge_repo=None, release_repo=None):
+def installation_token(app, installation, pem, *, merge_repo=None, release_repo=None, external_repo=None):
     require(type(installation) is int and installation > 0, "Invalid installation ID.")
     path = f"/app/installations/{installation}/access_tokens"
     permissions = {
@@ -291,7 +291,7 @@ def installation_token(app, installation, pem, *, merge_repo=None, release_repo=
         "statuses": "read",
     }
     payload = {"permissions": permissions}
-    require(not (merge_repo and release_repo), "Choose one operation per token.")
+    require(sum(bool(r) for r in (merge_repo, release_repo, external_repo)) <= 1, "Choose one operation per token.")
     write_repo = merge_repo or release_repo
     if write_repo:
         policy = "merge_repos" if merge_repo else "release_repos"
@@ -304,10 +304,12 @@ def installation_token(app, installation, pem, *, merge_repo=None, release_repo=
             and (write_repo in allowed or owner + "/*" in allowed),
             f"Check {policy}. This repository has no authorization for that operation.",
         )
-        payload["repositories"] = [write_repo.split("/")[1]]
         permissions["contents"] = "write"
         permissions.pop("issues")
         permissions["pull_requests"] = "read" if release_repo else "write"
+    target = write_repo or external_repo
+    if target:
+        payload["repositories"] = [target.split("/")[1]]
     issued = github(path, signed(app, pem), post=True, payload=payload)
     token = issued["token"]
     require(isinstance(token, str) and token.strip(), "GitHub did not issue an installation token.")
@@ -315,10 +317,17 @@ def installation_token(app, installation, pem, *, merge_repo=None, release_repo=
         require(
             issued["permissions"].get("contents") == permissions["contents"], "Wrong token permissions."
         )
-        if write_repo:
+        if external_repo:
+            allowed = {**permissions, "metadata": "read"}
             require(
-                [repo["full_name"].casefold() for repo in issued.get("repositories", [])] == [write_repo],
-                "The write token must cover only the requested repository.",
+                all(allowed.get(key) == value for key, value in issued["permissions"].items())
+                and issued["permissions"].get("pull_requests") == "write",
+                "Unexpected permissions for the external repository.",
+            )
+        if target:
+            require(
+                [repo["full_name"].casefold() for repo in issued.get("repositories", [])] == [target],
+                "The token must cover only the requested repository.",
             )
         yield token
     finally:
@@ -496,6 +505,82 @@ def discussion(args, expected, env):
     )
 
 
+def api_repository(args):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("-i", action="store_true")
+    parser.add_argument("--method", "-X")
+    parser.add_argument("--field", "-F")
+    parser.add_argument("--raw-field", "-f")
+    parser.add_argument("--preview", "-p")
+    parser.add_argument("--jq", "-q")
+    parser.add_argument("--template", "-t")
+    parser.add_argument("--cache")
+    parser.add_argument("--input")
+    parser.add_argument("endpoint", nargs="?")
+    options, _ = parser.parse_known_args(args)
+    match = re.match(r"^/?repos/([^/]+)/([^/?#]+)(?:[/?#]|$)", options.endpoint or "")
+    return profile_config.repository_name("/".join(match.groups())) if match else None
+
+
+def explicit_repository(args):
+    """Only explicit CLI targets can select another installation."""
+    if args[0] == "api":
+        return api_repository(args[1:])
+
+    # gh consumes the next argument as data even if it looks like a flag.
+    values = {
+        "--body", "-b", "--body-file", "-F", "--title", "-t", "--template",
+        "--head", "--base", "--label", "--assignee", "--milestone", "--reviewer",
+        "--json", "--jq", "-q", "--search",
+    }
+    switches = {"--draft", "--fill", "--fill-first", "--fill-verbose", "--no-maintainer-edit"}
+
+    def routing_flag(arg):
+        return arg in ("--", "--repo") or arg.startswith(("--repo=", "-R"))
+
+    repo = None
+    unknown_flag = False
+    tokens = iter(args[1:])
+    for arg in tokens:
+        if arg in values:
+            value = next(tokens, "")
+            require(not (unknown_flag and routing_flag(value)), "Put --repo before ambiguous option values.")
+            unknown_flag = False
+            continue
+        if routing_flag(arg):
+            require(not unknown_flag, "Put --repo before other flags to make the target clear.")
+            if arg == "--":
+                break
+            require(repo is None, "Specify one repository per command.")
+            if arg in ("--repo", "-R"):
+                name = next(tokens, None)
+            elif arg.startswith("--repo="):
+                name = arg.split("=", 1)[1]
+            else:
+                name = arg[2:].removeprefix("=")
+            repo = profile_config.repository_name(name)
+            unknown_flag = False
+            continue
+        unknown_flag = arg.startswith("-") and "=" not in arg and arg not in switches
+    return repo
+
+
+def external_installation(info, pem, repo):
+    owner = repo.split("/")[0]
+    allowed = {rule.casefold() for rule in PROFILE.get("external_repos", [])}
+    require(repo in allowed or owner + "/*" in allowed, "This repository is not in external_repos.")
+    target = github(f"/repos/{repo}/installation", signed(info, pem))
+    require(
+        target["app_id"] == info["app"]
+        and target["app_slug"] == info["slug"]
+        and target["account"]["login"].casefold() == owner
+        and not target.get("suspended_at")
+        and target["id"] != info["installation"],
+        "Check the GitHub App installation for this repository.",
+    )
+    return target["id"]
+
+
 def run_gh(info, pem, args):
     # Clients use this probe to choose a transport. Never forward an auth command to gh.
     if args[:2] == ["auth", "status"]:
@@ -533,9 +618,15 @@ def run_gh(info, pem, args):
             "A release needs --mode full and the exact target SHA.",
         )
     scope = {"release_repo": release.repo} if release else {"merge_repo": merge_repo}
+    installation = info["installation"]
+    if PROFILE.get("external_repos") and not (merge_repo or release):
+        repo = explicit_repository(args)
+        if repo and repo.split("/")[0] != PERSONAL.casefold():
+            installation = external_installation(info, pem, repo)
+            scope = {"external_repo": repo}
     with (
         tempfile.TemporaryDirectory(prefix="github-bot-") as config,
-        installation_token(info, info["installation"], pem, **scope) as token,
+        installation_token(info, installation, pem, **scope) as token,
     ):
         env = process_env()
         env.update(GH_TOKEN=token, GH_CONFIG_DIR=config)
@@ -835,8 +926,14 @@ def main():
     parser.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     action = options.action
-    if options.args and action != "gh":
-        parser.error("Only gh accepts extra arguments.")
+    if action == "serve" and options.args:
+        server = argparse.ArgumentParser(prog="bot.py serve", allow_abbrev=False)
+        server.add_argument("--repo", required=True, action="append")
+        targets = server.parse_args(options.args).repo
+        require(len(targets) == 1, "Specify a single external repository.")
+        repo = profile_config.repository_name(targets[0])
+    elif options.args and action != "gh":
+        parser.error("Only gh and serve accept extra arguments.")
     if action == "configure":
         configure()
         return
@@ -883,6 +980,11 @@ def main():
         else:
             verify_server()
             os.chdir(ROOT)
+            if options.args:
+                installation = external_installation(info, pem, repo)
+                with installation_token(info, installation, pem, external_repo=repo) as token:
+                    env = dict(process_env(), GITHUB_PERSONAL_ACCESS_TOKEN=token)
+                    sys.exit(sp.call(command(), env=env))
             env = server_env(info, pem)
             if WIN:
                 sys.exit(sp.call(command(), env=env))
