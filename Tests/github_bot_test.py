@@ -378,6 +378,7 @@ class LauncherTest(unittest.TestCase):
             ["pr", "list", "-R", "other/tool", "--repo=other/tool"],
             ["issue", "list", "--repo", "other/tool", "-R", "example-owner/tool"],
             ["pr", "list", "--unknown", "--repo=other/tool"],
+            ["issue", "create", "-l", "--body", "--repo", "other/tool"],
         ):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
                 self.bot.run_gh(self.info, b"dummy", args)

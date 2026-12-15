@@ -534,15 +534,20 @@ def explicit_repository(args):
         "--json", "--jq", "-q", "--search",
     }
     switches = {"--draft", "--fill", "--fill-first", "--fill-verbose", "--no-maintainer-edit"}
+
+    def routing_flag(arg):
+        return arg in ("--", "--repo") or arg.startswith(("--repo=", "-R"))
+
     repo = None
     unknown_flag = False
     tokens = iter(args[1:])
     for arg in tokens:
         if arg in values:
-            next(tokens, None)
+            value = next(tokens, "")
+            require(not (unknown_flag and routing_flag(value)), "Put --repo before ambiguous option values.")
             unknown_flag = False
             continue
-        if arg == "--" or arg == "--repo" or arg.startswith(("--repo=", "-R")):
+        if routing_flag(arg):
             require(not unknown_flag, "Put --repo before other flags to make the target clear.")
             if arg == "--":
                 break
