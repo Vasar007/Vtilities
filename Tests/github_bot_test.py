@@ -301,12 +301,187 @@ class LauncherTest(unittest.TestCase):
                 self.fail("Unexpected repository")
             api.assert_called_with("/installation/token", "mock", revoke=True)
 
+    def external_api(self):
+        self.info["app"] = 17
+        self.bot.PROFILE["external_repos"] = ["Other/Tool"]
+        installation = {
+            "id": 42,
+            "app_id": self.info["app"],
+            "app_slug": self.info["slug"],
+            "account": {"login": "Other"},
+            "suspended_at": None,
+        }
+        issued = {
+            "token": "mock-external",
+            "permissions": {
+                "contents": "read",
+                "issues": "write",
+                "pull_requests": "write",
+                "checks": "read",
+                "actions": "read",
+                "statuses": "read",
+                "metadata": "read",
+            },
+            "repositories": [{"full_name": "Other/Tool"}],
+        }
+        self.enterContext(patch.object(self.bot, "signed", return_value="mock"))
+        api = self.enterContext(patch.object(self.bot, "github"))
+        api.side_effect = [installation, issued, None]
+        return api, installation, issued
+
+    def test_cli_selects_the_installation_and_limits_the_token_to_one_repository(self):
+        api, installation, issued = self.external_api()
+        for args in (
+            ["pr", "create", "--head", "topic", "--repo", "OTHER/tool"],
+            ["issue", "list", "--repo=other/tool"],
+            ["pr", "-R", "other/tool", "list"],
+            ["pr", "list", "-Rother/tool"],
+            ["issue", "list", "-R=other/tool"],
+            ["api", "repos/other/tool"],
+            ["api", "/repos/other/tool/pulls?state=open"],
+            ["api", "-X", "GET", "repos/other/tool"],
+            ["api", "--paginate", "repos/other/tool/issues"],
+        ):
+            with self.subTest(args=args):
+                api.reset_mock()
+                api.side_effect = [installation, issued, None]
+                self.assertEqual(self.bot.run_gh(self.info, b"dummy", args), 7)
+                lookup, mint, revoke = api.call_args_list
+                self.assertEqual(lookup.args[0], "/repos/other/tool/installation")
+                self.assertEqual(mint.args[0], "/app/installations/42/access_tokens")
+                payload = mint.kwargs["payload"]
+                self.assertEqual(payload["repositories"], ["tool"])
+                self.assertEqual(payload["permissions"]["contents"], "read")
+                self.assertEqual(payload["permissions"]["pull_requests"], "write")
+                self.assertEqual(self.calls[-1][1]["GH_TOKEN"], issued["token"])
+                self.assertEqual(self.calls[-1][0][1:], args)
+                self.assertEqual(revoke.args, ("/installation/token", issued["token"]))
+                self.assertTrue(revoke.kwargs["revoke"])
+                self.assertEqual(self.info["installation"], 5)
+
+    def test_external_owner_pattern_still_scopes_the_token_to_one_repository(self):
+        api, _, _ = self.external_api()
+        self.bot.PROFILE["external_repos"] = ["other/*"]
+        self.settings.validate(self.bot.PROFILE)
+        self.bot.run_gh(self.info, b"dummy", ["issue", "list", "-R", "other/tool"])
+        self.assertEqual(api.call_args_list[1].kwargs["payload"]["repositories"], ["tool"])
+
+    def test_untrusted_or_ambiguous_targets_stop_before_lookup(self):
+        api, _, _ = self.external_api()
+        for args in (
+            ["pr", "list", "--repo", "other/toolbox"],
+            ["api", "repos/other-team/tool/issues"],
+            ["pr", "list", "-R", "other/tool", "--repo=other/tool"],
+            ["issue", "list", "--repo", "other/tool", "-R", "example-owner/tool"],
+        ):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                self.bot.run_gh(self.info, b"dummy", args)
+        api.assert_not_called()
+        self.assertFalse(self.calls)
+
+    def test_legacy_and_owner_commands_keep_the_default_installation(self):
+        with patch.object(self.bot, "installation_token", return_value=nullcontext("mock-app")) as mint:
+            for repos, args in (
+                (None, ["pr", "list", "--repo", "other/tool"]),
+                ([], ["pr", "list", "--repo", "other/tool"]),
+                (["other/tool"], ["pr", "list", "--repo", "example-owner/tool"]),
+                (["other/tool"], ["pr", "list", "--", "--repo", "other/tool"]),
+                (["other/tool"], ["issue", "create", "--body", "Try --repo other/tool"]),
+                (["other/tool"], ["api", "--jq", "repos/other/tool", "repos/example-owner/tool"]),
+            ):
+                with self.subTest(repos=repos, args=args):
+                    if repos is None:
+                        self.bot.PROFILE.pop("external_repos", None)
+                    else:
+                        self.bot.PROFILE["external_repos"] = repos
+                    self.bot.run_gh(self.info, b"dummy", args)
+                    self.assertEqual(mint.call_args.args[1], self.info["installation"])
+                    self.assertEqual(self.calls[-1][1]["GH_TOKEN"], "mock-app")
+
+    def test_unavailable_or_mismatched_installation_never_uses_the_owner(self):
+        api, installation, _ = self.external_api()
+        for change in (
+            {"id": 0},
+            {"id": True},
+            {"id": self.info["installation"]},
+            {"account": {"login": "another"}},
+            {"app_id": 99},
+            {"app_slug": "another-app"},
+            {"suspended_at": "2026-01-01T00:00:00Z"},
+            None,
+        ):
+            with self.subTest(change=change):
+                api.reset_mock()
+                api.side_effect = [RuntimeError("No installation") if change is None else installation | change]
+                with self.assertRaises(RuntimeError):
+                    self.bot.run_gh(self.info, b"dummy", ["pr", "list", "--repo", "other/tool"])
+                api.assert_called_once()
+                self.assertEqual(api.call_args.args[0], "/repos/other/tool/installation")
+                self.assertFalse(self.calls)
+
+    def test_external_token_with_excess_access_is_revoked_before_cli_use(self):
+        api, installation, issued = self.external_api()
+        for change in (
+            {"repositories": [{"full_name": "another/tool"}]},
+            {"repositories": [*issued["repositories"], {"full_name": "other/extra"}]},
+            {"permissions": issued["permissions"] | {"contents": "write"}},
+            {"permissions": issued["permissions"] | {"pull_requests": "read"}},
+            {"permissions": issued["permissions"] | {"administration": "write"}},
+        ):
+            with self.subTest(change=change):
+                api.side_effect = [installation, issued | change, None]
+                with self.assertRaises(RuntimeError):
+                    self.bot.run_gh(self.info, b"dummy", ["pr", "list", "--repo", "other/tool"])
+                api.assert_called_with("/installation/token", issued["token"], revoke=True)
+                self.assertFalse(self.calls)
+
+    def run_mcp(self, args, *, windows):
+        self.bot.RECORD.parent.mkdir(parents=True, exist_ok=True)
+        self.bot.RECORD.write_text(json.dumps(self.info))
+        with (
+            patch.object(sys, "argv", ["bot.py", "serve", *args]),
+            patch.object(self.bot, "WIN", windows),
+            patch.object(self.bot, "secret", return_value=b"dummy"),
+            patch.object(self.bot, "fingerprint", return_value="fp"),
+            patch.object(self.bot, "verify_server"),
+            patch.object(os, "chdir"),
+            patch.object(os, "execve") as replace,
+            patch.object(subprocess, "call", return_value=7) as serve,
+            self.assertRaises(SystemExit) as result,
+        ):
+            self.bot.main()
+        self.assertEqual(result.exception.code, 7)
+        replace.assert_not_called()
+        serve.assert_called_once()
+        return serve.call_args.kwargs["env"]
+
+    def test_default_mcp_keeps_the_owner_installation(self):
+        api, _, _ = self.external_api()
+        env = self.run_mcp([], windows=True)
+        api.assert_not_called()
+        self.assertEqual(env["GITHUB_APP_INSTALLATION_ID"], str(self.info["installation"]))
+        self.assertNotIn("GITHUB_PERSONAL_ACCESS_TOKEN", env)
+
+    def test_external_mcp_gets_only_the_scoped_token_and_revokes_it_on_exit(self):
+        api, _, issued = self.external_api()
+        env = self.run_mcp(["--repo", "other/tool"], windows=False)
+        self.assertEqual(env["GITHUB_PERSONAL_ACCESS_TOKEN"], issued["token"])
+        self.assertFalse(any(key.startswith("GITHUB_APP_") for key in env))
+        self.assertEqual(api.call_args_list[1].kwargs["payload"]["repositories"], ["tool"])
+        api.assert_called_with("/installation/token", issued["token"], revoke=True)
+
     def test_reject_unsafe_host_and_path_values(self):
         for key, value in (
             ("owner", "foo;echo"),
             ("install_dir", "../repo"),
             ("install_dir", "/etc"),
             ("merge_repos", ["user/*"]),
+            ("external_repos", "other/tool"),
+            ("external_repos", ["example-owner/tool"]),
+            ("external_repos", ["other/tool*"]),
+            ("external_repos", ["other/."]),
+            ("external_repos", ["other/.."]),
+            ("external_repos", ["*/tool"]),
             ("bot_id", True),
             ("default_identity", "personal"),
             ("default_identity", ["owner"]),

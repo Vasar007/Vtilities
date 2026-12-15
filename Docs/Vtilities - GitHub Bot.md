@@ -26,6 +26,7 @@ Do not place keys, credentials, downloaded programs or personal configuration in
 6. Set `bot_id` to the numeric ID of the bot user. For a new registration, omit it until setup reports the ID.
 7. Set `default_identity` to `bot` or `owner`. See [Choose the default identity](#choose-the-default-identity).
 8. Leave `merge_repos` and `release_repos` empty until you approve [merges or releases](#optional-squash-merge).
+9. To use the app on another account, add [external repositories](#external-repositories) to the local profile on that host.
 
 Run the following commands in the checkout on each host. To update the installed Python files, add `-Update`.
 The installer preserves credentials and local data. The launcher runs the installed copy.
@@ -122,6 +123,38 @@ With `--as`, the launcher supports issue and pull request commands. For a discus
 For `pr create`, pass `--head` and an existing remote branch. Git transfers and signatures use separate credentials.
 A PR request does not change commit authors. With the bot default, the client rules give each new agent commit the bot name and email.
 Preserve existing authors and signing requirements. A request to use the other account applies only to the named operation.
+
+## External repositories
+
+The other account must install the same GitHub App and grant access to the repository.
+Add the repository to `external_repos` in your local profile. Keep this list outside Git.
+An empty or missing list keeps the original installation for all CLI commands.
+
+```json
+{
+  "external_repos": ["example-team/tool"]
+}
+```
+
+Use an exact name when possible. The rule `example-team/*` covers every current and future repository
+that the app can access on that account. The launcher compares names without regard to case.
+It refuses an unlisted external target, an inactive installation or a different app.
+It never retries a failed command with another identity.
+
+```powershell
+./Invoke-GitHubBot.ps1 gh pr list --repo example-team/tool
+./Invoke-GitHubBot.ps1 gh api repos/example-team/tool/branches
+./Invoke-GitHubBot.ps1 serve --repo example-team/tool
+```
+
+For the CLI, specify one repository with `--repo` or `-R`. For `gh api`, put the repository endpoint first.
+The launcher does not infer a target from the working directory, a GraphQL query or a pull request URL.
+Commands without an explicit target and commands for the configured owner keep the original installation.
+
+For MCP, start a separate stdio session with `serve --repo` for one external repository.
+The launcher gives this session a token for that repository and keeps the app key out of the child process.
+Restart the session when the token expires after one hour. Plain `serve` keeps automatic renewal on the original installation.
+See [GitHub App permissions](Vtilities%20-%20GitHub%20Permissions.md#external-access) for the limits.
 
 ## Keys and recovery
 
