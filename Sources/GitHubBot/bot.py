@@ -497,6 +497,19 @@ def discussion(args, expected, env):
 
 
 def run_gh(info, pem, args):
+    # Clients use this probe to choose a transport. Never forward an auth command to gh.
+    if args[:2] == ["auth", "status"]:
+        require(
+            args[2:] in (
+                [],
+                ["--active"],
+                ["--hostname", "github.com"],
+                ["--active", "--hostname", "github.com"],
+                ["--hostname", "github.com", "--active"],
+            ),
+            "For auth status, use only --active and --hostname github.com.",
+        )
+        args = ["whoami"]
     merge_repo = None
     release = None
     if args[:2] == ["--mode", "full"]:
