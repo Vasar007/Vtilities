@@ -89,6 +89,9 @@ class LauncherTest(unittest.TestCase):
             self.assertNotIn("GH_DEBUG", env)
 
     def test_auth_status_checks_the_bot_without_forwarding_auth(self):
+        info = {**self.info, "app": 1, "fingerprint": "fp"}
+        self.bot.RECORD.parent.mkdir(parents=True, exist_ok=True)
+        self.bot.RECORD.write_text(json.dumps(info))
         for flags in (
             [],
             ["--active"],
@@ -99,13 +102,17 @@ class LauncherTest(unittest.TestCase):
             self.calls.clear()
             with (
                 self.subTest(flags=flags),
+                patch.object(sys, "argv", ["bot.py", "gh", "auth", "status", *flags]),
+                patch.object(self.bot, "secret", return_value=b"dummy"),
+                patch.object(self.bot, "fingerprint", return_value="fp"),
                 patch.object(self.bot, "installation_token", return_value=nullcontext("mock-app")) as mint,
                 redirect_stdout(io.StringIO()) as output,
             ):
-                code = self.bot.run_gh(self.info, b"dummy", ["auth", "status", *flags])
-                self.assertEqual(code, 0)
+                with self.assertRaises(SystemExit) as result:
+                    self.bot.main()
+                self.assertEqual(result.exception.code, 0)
                 self.assertEqual(output.getvalue(), self.bot.BOT_LOGIN + "\n")
-                mint.assert_called_once_with(self.info, 5, b"dummy", merge_repo=None)
+                mint.assert_called_once_with(info, 5, b"dummy", merge_repo=None)
                 [(command, env)] = self.calls
                 self.assertIn(".data.viewer.login", command)
                 self.assertEqual(env["GH_TOKEN"], "mock-app")
@@ -119,11 +126,11 @@ class LauncherTest(unittest.TestCase):
                 self.subTest(code=code),
                 patch.object(self.bot, "installation_token", return_value=nullcontext("mock-app")),
                 redirect_stdout(io.StringIO()) as output,
-                self.assertRaisesRegex(RuntimeError, "could not confirm"),
             ):
-                self.bot.run_gh(self.info, b"dummy", ["auth", "status"])
-            self.proc.assert_called_once()
-            self.assertEqual(output.getvalue(), "")
+                with self.assertRaisesRegex(RuntimeError, "could not confirm"):
+                    self.bot.run_gh(self.info, b"dummy", ["auth", "status"])
+                self.proc.assert_called_once()
+                self.assertEqual(output.getvalue(), "")
 
     def test_auth_status_does_not_enable_other_auth_commands_or_flags(self):
         with patch.object(self.bot, "installation_token") as mint:
@@ -138,6 +145,9 @@ class LauncherTest(unittest.TestCase):
                 ["status", "-t"],
                 ["status", "--json", "hosts"],
                 ["status", "--hostname", "example.org"],
+                ["status", "--active", "--hostname=github.com"],
+                ["status", "-h", "github.com"],
+                ["status", "-a"],
                 ["status", "--active", "--active"],
                 ["status", "--active", "--hostname", "github.com", "--show-token"],
             ):
@@ -168,6 +178,7 @@ class LauncherTest(unittest.TestCase):
             ["--as", owner, "pr", "merge", "3"],
             ["--as", owner, "pr", "new", "-fw"],
             ["--as", owner, "auth", "token"],
+            ["--as", owner, "auth", "status"],
             ["--as", owner, "--mode", "full", "pr", "merge", "3"],
         ):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
