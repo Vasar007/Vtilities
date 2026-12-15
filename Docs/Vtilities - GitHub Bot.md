@@ -147,7 +147,8 @@ It never retries a failed command with another identity.
 ./Invoke-GitHubBot.ps1 serve --repo example-team/tool
 ```
 
-For the CLI, specify one repository with `--repo` or `-R`. For `gh api`, put the repository endpoint first.
+For the CLI, specify one repository with `--repo` or `-R` before other flags.
+The launcher rejects ambiguous targets. For `gh api`, put the repository endpoint first.
 The launcher does not infer a target from the working directory, a GraphQL query or a pull request URL.
 Commands without an explicit target and commands for the configured owner keep the original installation.
 

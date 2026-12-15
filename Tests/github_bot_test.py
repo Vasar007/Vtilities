@@ -340,7 +340,11 @@ class LauncherTest(unittest.TestCase):
             ["api", "repos/other/tool"],
             ["api", "/repos/other/tool/pulls?state=open"],
             ["api", "-X", "GET", "repos/other/tool"],
+            ["api", "-iX", "GET", "repos/other/tool"],
             ["api", "--paginate", "repos/other/tool/issues"],
+            ["pr", "comment", "1", "--body", "--", "--repo", "other/tool"],
+            ["pr", "comment", "1", "-b", "-Release status", "--repo", "other/tool"],
+            ["pr", "create", "--draft", "--repo", "other/tool", "--head", "topic"],
         ):
             with self.subTest(args=args):
                 api.reset_mock()
@@ -373,6 +377,7 @@ class LauncherTest(unittest.TestCase):
             ["api", "repos/other-team/tool/issues"],
             ["pr", "list", "-R", "other/tool", "--repo=other/tool"],
             ["issue", "list", "--repo", "other/tool", "-R", "example-owner/tool"],
+            ["pr", "list", "--unknown", "--repo=other/tool"],
         ):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
                 self.bot.run_gh(self.info, b"dummy", args)
@@ -387,6 +392,9 @@ class LauncherTest(unittest.TestCase):
                 (["other/tool"], ["pr", "list", "--repo", "example-owner/tool"]),
                 (["other/tool"], ["pr", "list", "--", "--repo", "other/tool"]),
                 (["other/tool"], ["issue", "create", "--body", "Try --repo other/tool"]),
+                (["other/tool"], ["pr", "comment", "1", "--body", "--repo=other/tool"]),
+                (["other/tool"], ["issue", "create", "--title", "-Rother/tool"]),
+                (["other/tool"], ["pr", "edit", "1", "--body-file", "--repo=other/tool"]),
                 (["other/tool"], ["api", "--jq", "repos/other/tool", "repos/example-owner/tool"]),
             ):
                 with self.subTest(repos=repos, args=args):

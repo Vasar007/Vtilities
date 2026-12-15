@@ -505,28 +505,59 @@ def discussion(args, expected, env):
     )
 
 
+def api_repository(args):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("-i", action="store_true")
+    parser.add_argument("--method", "-X")
+    parser.add_argument("--field", "-F")
+    parser.add_argument("--raw-field", "-f")
+    parser.add_argument("--preview", "-p")
+    parser.add_argument("--jq", "-q")
+    parser.add_argument("--template", "-t")
+    parser.add_argument("--cache")
+    parser.add_argument("--input")
+    parser.add_argument("endpoint", nargs="?")
+    options, _ = parser.parse_known_args(args)
+    match = re.match(r"^/?repos/([^/]+)/([^/?#]+)(?:[/?#]|$)", options.endpoint or "")
+    return profile_config.repository_name("/".join(match.groups())) if match else None
+
+
 def explicit_repository(args):
     """Only explicit CLI targets can select another installation."""
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     if args[0] == "api":
-        # Skip flags that take values so a query or input file cannot select an installation.
-        parser.add_argument("--method", "-X")
-        parser.add_argument("--field", "-F")
-        parser.add_argument("--raw-field", "-f")
-        parser.add_argument("--preview", "-p")
-        parser.add_argument("--jq", "-q")
-        parser.add_argument("--template", "-t")
-        parser.add_argument("--cache")
-        parser.add_argument("--input")
-        parser.add_argument("endpoint", nargs="?")
-        options, _ = parser.parse_known_args(args[1:])
-        match = re.match(r"^/?repos/([^/]+)/([^/?#]+)(?:[/?#]|$)", options.endpoint or "")
-        return profile_config.repository_name("/".join(match.groups())) if match else None
+        return api_repository(args[1:])
 
-    parser.add_argument("--repo", "-R", action="append", default=[])
-    options, _ = parser.parse_known_args(args[1:])
-    require(len(options.repo) <= 1, "Specify one repository per command.")
-    return profile_config.repository_name(options.repo[0]) if options.repo else None
+    # gh consumes the next argument as data even if it looks like a flag.
+    values = {
+        "--body", "-b", "--body-file", "-F", "--title", "-t", "--template",
+        "--head", "--base", "--label", "--assignee", "--milestone", "--reviewer",
+        "--json", "--jq", "-q", "--search",
+    }
+    switches = {"--draft", "--fill", "--fill-first", "--fill-verbose", "--no-maintainer-edit"}
+    repo = None
+    unknown_flag = False
+    tokens = iter(args[1:])
+    for arg in tokens:
+        if arg in values:
+            next(tokens, None)
+            unknown_flag = False
+            continue
+        if arg == "--" or arg == "--repo" or arg.startswith(("--repo=", "-R")):
+            require(not unknown_flag, "Put --repo before other flags to make the target clear.")
+            if arg == "--":
+                break
+            require(repo is None, "Specify one repository per command.")
+            if arg in ("--repo", "-R"):
+                name = next(tokens, None)
+            elif arg.startswith("--repo="):
+                name = arg.split("=", 1)[1]
+            else:
+                name = arg[2:].removeprefix("=")
+            repo = profile_config.repository_name(name)
+            unknown_flag = False
+            continue
+        unknown_flag = arg.startswith("-") and "=" not in arg and arg not in switches
+    return repo
 
 
 def external_installation(info, pem, repo):
