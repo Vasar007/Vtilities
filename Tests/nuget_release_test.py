@@ -1,6 +1,7 @@
 """Run both release profiles against local archives and an in-memory feed."""
 
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from http.client import IncompleteRead
 import io
 import os
 from pathlib import Path
@@ -50,7 +51,7 @@ class ReleaseTests(unittest.TestCase):
                     url = f"https://www.nuget.org/api/v2/symbolpackage/{name}/{self.version}"
                 self.urls[path] = url
 
-    def archive(self, path, *, commit=SHA, version=None, identity=None, dependencies=None):
+    def archive(self, path, *, commit=SHA, version=None, identity=None, dependencies=None, groups=None):
         name = path.stem.removesuffix("." + self.version)
         package_type = ""
         if path.suffix == ".snupkg":
@@ -58,12 +59,14 @@ class ReleaseTests(unittest.TestCase):
         if dependencies is None and name == "Acolyte.NET":
             dependencies = [("Acolyte.CSharp", "3.0.0"), ("Acolyte.FSharp", "3.0.0")]
         links = "".join(f'<dependency id="{key}" version="{v}"/>' for key, v in dependencies or [])
+        if groups is None:
+            groups = f"<group>{links}</group>"
         with ZipFile(path, "w") as archive:
             archive.writestr(f"{name}.nuspec", f"""
 <package xmlns="urn:example"><metadata>
 <id>{identity or name}</id><version>{version or self.version}</version>
 <repository commit="{commit}"/>{package_type}
-<dependencies><group>{links}</group></dependencies>
+<dependencies>{groups}</dependencies>
 </metadata></package>""")
 
     def download(self, url, timeout):
@@ -76,6 +79,7 @@ class ReleaseTests(unittest.TestCase):
     def upload(self, command):
         path = Path(command[3])
         self.assertEqual(command[:3], ["dotnet", "nuget", "push"])
+        self.assertEqual(command[-4:], ["--source", "https://api.nuget.org/v3/index.json", "--api-key", "fixture"])
         self.assertEqual("--no-symbols" in command, path.suffix == ".nupkg")
         self.assertNotIn("--skip-duplicate", command)
         self.assertNotIn(self.urls[path], self.remote)
@@ -183,6 +187,60 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(SystemExit) as error:
                 release.main(self.args)
             self.assertEqual(error.exception.code, 2)
+
+    def test_each_target_needs_both_dependencies(self):
+        self.fixtures()
+        csharp = '<dependency id="Acolyte.CSharp" version="3.0.0"/>'
+        fsharp = '<dependency id="Acolyte.FSharp" version="3.0.0"/>'
+        for path in (self.paths[2], self.paths[5]):
+            with self.subTest(path=path):
+                self.archive(path, groups=f'<group targetFramework="net10.0">{csharp}</group>'
+                                          f'<group targetFramework="net11.0">{fsharp}</group>')
+                with self.assertRaisesRegex(SystemExit, "bundle dependencies"):
+                    release.main(self.args)
+                self.archive(path, groups=f'<group targetFramework="net10.0">{csharp}{fsharp}</group>'
+                                          f'<group targetFramework="net11.0">{csharp}{fsharp}</group>')
+        self.inspect()
+
+    def test_missing_key_stops_before_preflight(self):
+        self.fixtures(single=True)
+        self.inspect()
+        del os.environ["NUGET_API_KEY"]
+        with self.assertRaisesRegex(SystemExit, "NUGET_API_KEY"):
+            self.publish()
+        self.read.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_retry_only_reads_after_successful_push(self):
+        self.fixtures(single=True)
+        self.inspect()
+        failures = iter([HTTPError("url", 503, "", {}, None), IncompleteRead(b""), b"cut zip"])
+
+        def interrupted(url, timeout):
+            failure = next(failures, None) if self.remote else None
+            if isinstance(failure, Exception):
+                raise failure
+            if failure:
+                return io.BytesIO(failure)
+            return self.download(url, timeout)
+
+        self.read.side_effect = interrupted
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
+
+    def test_forbidden_read_after_push_stops_the_release(self):
+        self.fixtures(single=True)
+        self.inspect()
+
+        def denied(url, timeout):
+            if self.remote:
+                raise HTTPError(url, 403, "", {}, None)
+            return self.download(url, timeout)
+
+        self.read.side_effect = denied
+        with self.assertRaises(HTTPError):
+            self.publish()
+        self.assertEqual(self.uploads(), self.paths[:1])
 
     def test_failed_preflight_is_not_a_missing_package(self):
         self.fixtures(single=True)

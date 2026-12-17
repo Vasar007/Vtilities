@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+from http.client import HTTPException
 import io
 import os
 from pathlib import Path
@@ -9,9 +10,25 @@ import time
 from urllib.error import HTTPError
 from urllib.request import urlopen
 import xml.etree.ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 STABLE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+
+
+def bundle_matches(metadata, packages, version):
+    dependencies = metadata.findall("{*}dependencies")
+    if len(dependencies) != 1:
+        return False
+    root = dependencies[0]
+    groups = root.findall("{*}group")
+    if groups and root.findall("{*}dependency"):
+        return False
+    expected = sorted((name, version) for name in packages)
+    for group in groups or [root]:
+        links = group.findall("{*}dependency")
+        if sorted((item.get("id", ""), item.get("version", "")) for item in links) != expected:
+            return False
+    return True
 
 
 def inspect_packages(version, commit, packages, bundle, folder=Path("packages")):
@@ -35,11 +52,8 @@ def inspect_packages(version, commit, packages, bundle, folder=Path("packages"))
                 raise SystemExit(f"Package identity mismatch in {path}")
             if [repo.get("commit") for repo in metadata.findall("{*}repository")] != [commit]:
                 raise SystemExit(f"Wrong source commit in {path}")
-            if name == bundle:
-                links = metadata.findall(".//{*}dependency")
-                if (sorted(item.get("id", "") for item in links) != sorted(packages) or
-                        any(item.get("version") != version for item in links)):
-                    raise SystemExit(f"Invalid bundle dependencies in {path}")
+            if name == bundle and not bundle_matches(metadata, packages, version):
+                raise SystemExit(f"Invalid bundle dependencies in {path}")
             symbols = metadata.find("{*}packageTypes/{*}packageType[@name='SymbolsPackage']") is not None
             if symbols != (path.suffix == ".snupkg"):
                 raise SystemExit(f"Wrong package type in {path}")
@@ -77,6 +91,9 @@ def published(path, version, name):
 
 
 def publish(paths, version):
+    key = os.environ.get("NUGET_API_KEY")
+    if not key:
+        raise SystemExit("Set NUGET_API_KEY for publication.")
     # Check every existing version before writing anything. A retry can repair
     # a missing symbol upload without resending the main package.
     missing = [(name, path) for name, path in paths if not published(path, version, name)]
@@ -86,7 +103,7 @@ def publish(paths, version):
             "dotnet", "nuget", "push", str(path),
             *options,
             "--source", "https://api.nuget.org/v3/index.json",
-            "--api-key", os.environ["NUGET_API_KEY"],
+            "--api-key", key,
         ])
         if result.returncode:
             raise SystemExit(f"Push failed for {path.name}. Wait for indexing and inspect NuGet before a retry.")
@@ -98,7 +115,7 @@ def publish(paths, version):
             except HTTPError as error:
                 if error.code < 500 and error.code != 429:
                     raise
-            except OSError:
+            except (OSError, HTTPException, BadZipFile):
                 # Retry only the read after a successful push.
                 continue
         else:

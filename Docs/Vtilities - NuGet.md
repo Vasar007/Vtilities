@@ -28,8 +28,9 @@ Review each pin update in a pull request. To roll back, restore the previous pin
 ## Build and inspect
 
 Run commands from the library root. GitHub supplies `GITHUB_REPOSITORY` and `GITHUB_SHA`.
-Use a full checkout with the same source bytes as Git and a deterministic Release build.
-Pack one assembly per library with the package ID as its name.
+Use a full Git SHA-1 checkout with the same source bytes as Git and a deterministic Release build.
+Target one framework and pack one assembly per library with the package ID as its name.
+Keep generated sources under `obj/Release/` and embed them in the PDB.
 Put each portable PDB in a separate `.snupkg` next to its `.nupkg`.
 
 1. After packing, run the verifier on the build output in `artifacts`.

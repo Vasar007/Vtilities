@@ -28,6 +28,9 @@ class SymbolTests(unittest.TestCase):
             GIT_CONFIG_GLOBAL=os.devnull,
             GIT_CONFIG_NOSYSTEM="1",
             GITHUB_REPOSITORY=REPOSITORY,
+            TMP=str(root),
+            TEMP=str(root),
+            TMPDIR=str(root),
         )
         (root / "NuGet.Config").write_text(
             "<configuration><packageSources><clear/></packageSources></configuration>",
@@ -68,6 +71,15 @@ class SymbolTests(unittest.TestCase):
             "dotnet", "pack", "-c", "Release", "-o", "bundle",
             "-p:AssemblyName=Bundle", "-p:EnableDefaultCompileItems=false",
         )
+        cls.original = cls.source.read_bytes()
+        cls.modified = b"public class Library { public int Value => 123; }\n"
+        cls.source.write_bytes(cls.modified)
+        run("dotnet", "pack", "-c", "Release", "-o", "modified")
+        cls.source.write_bytes(cls.original)
+        extra = cls.repo / "Extra.cs"
+        extra.write_bytes(b"public class Extra { public int Value => 2; }\n")
+        run("dotnet", "pack", "-c", "Release", "-o", "extra")
+        extra.unlink()
         cls.library, = (cls.repo / "library").glob("*.nupkg")
         cls.symbols = cls.library.with_suffix(".snupkg")
 
@@ -98,10 +110,24 @@ class SymbolTests(unittest.TestCase):
     def test_wrong_checkout(self):
         self.rejected("GITHUB_SHA", GITHUB_SHA="0" * 40)
 
-    def test_modified_source(self):
-        self.addCleanup(self.source.write_bytes, self.source.read_bytes())
-        self.source.write_bytes(b"public class Library {}\n")
-        self.rejected("Source checksum mismatch")
+    def test_pdb_disagrees_with_clean_checkout(self):
+        self.rejected("Source checksum mismatch", "modified")
+
+    def test_sources_match_pdb_but_disagree_with_git(self):
+        self.addCleanup(self.source.write_bytes, self.original)
+        self.source.write_bytes(self.modified)
+        self.rejected("Source checksum mismatch", "modified")
+
+    def test_untracked_input_outside_generated_files(self):
+        self.rejected("Source unavailable", "extra")
+
+    def test_pdb_in_library(self):
+        folder = self.repo / "mixed"
+        folder.mkdir()
+        shutil.copy(self.symbols, folder)
+        with ZipFile(shutil.copy(self.library, folder), "a") as archive:
+            archive.writestr("lib/Library.pdb", b"unexpected")
+        self.rejected("Unexpected symbol layout", "mixed")
 
     def test_missing_symbols(self):
         folder = self.repo / "missing"

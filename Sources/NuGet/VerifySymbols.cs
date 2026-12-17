@@ -85,14 +85,14 @@ foreach (var path in packages)
     {
         var document = reader.GetDocument(handle);
         var name = reader.GetString(document.Name).Replace('\\', '/').Replace("//", "/");
-        // F# lists generated assembly attributes even when they have no sequence points.
         var source = name.StartsWith("/_/") ? name[3..] : null;
-        if (source != null && !tracked.ContainsKey(source) &&
-            name.Contains("/obj/Release/") && name.EndsWith("AssemblyAttributes.fs"))
-            continue;
-        if (reader.GetCustomDebugInformation(handle)
-            .Any(h => reader.GetGuid(reader.GetCustomDebugInformation(h).Kind) == embeddedSource))
-            continue; // Generated sources travel in the PDB.
+        if (source != null && !tracked.ContainsKey(source) && name.Contains("/obj/Release/"))
+        {
+            // F# also lists generated assembly attributes without embedded source.
+            if (name.EndsWith("AssemblyAttributes.fs") || reader.GetCustomDebugInformation(handle)
+                .Any(h => reader.GetGuid(reader.GetCustomDebugInformation(h).Kind) == embeddedSource))
+                continue;
+        }
         if (source == null || !tracked.TryGetValue(source, out var blob))
             throw new InvalidDataException($"Source unavailable at {commit}: {name}");
 
