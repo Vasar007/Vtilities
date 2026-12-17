@@ -53,6 +53,9 @@ class SymbolTests(unittest.TestCase):
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedFiles Include="Extra.cs" Condition="Exists('Extra.cs')" />
+  </ItemGroup>
 </Project>
 """, encoding="utf-8")
         cls.source = cls.repo / "Library.cs"
