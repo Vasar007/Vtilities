@@ -432,3 +432,52 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "different contents"):
             self.publish()
         self.assertEqual(self.uploads(), self.paths[:1])
+
+    def test_conflict_then_persistent_404_never_allows_upload(self):
+        self.fixtures()
+        self.inspect()
+        self.remote[self.urls[self.paths[-1]]] = self.paths[0].read_bytes()
+        with self.assertRaisesRegex(SystemExit, "different contents"):
+            self.publish()
+        self.remote.clear()
+        for _ in range(2):
+            with self.assertRaisesRegex(SystemExit, "did not index"):
+                self.publish()
+        self.push.assert_not_called()
+
+    def test_journal_failure_is_not_a_retryable_network_error(self):
+        self.fixtures(single=True)
+        self.inspect()
+        self.remote[self.urls[self.paths[0]]] = self.paths[0].read_bytes()
+        with patch.object(os, "fsync", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "disk full"):
+            self.publish()
+        self.push.assert_not_called()
+
+    def test_cannot_drop_bundle_role_after_inspection(self):
+        self.fixtures()
+        self.inspect()
+        self.args = [*ACOLYTE[:-2], "--package", "Acolyte.NET"]
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.publish()
+        self.read.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_partial_download_then_404_is_not_absence(self):
+        self.fixtures(single=True)
+        self.inspect()
+        original = self.urls[self.paths[0]]
+        attempts = 0
+
+        def interrupted(url, timeout):
+            nonlocal attempts
+            if url == original:
+                attempts += 1
+                if attempts == 1:
+                    return io.BytesIO(b"cut archive")
+                if attempts > 9:
+                    return io.BytesIO(self.paths[0].read_bytes())
+            return self.download(url, timeout)
+
+        self.read.side_effect = interrupted
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths[1:])

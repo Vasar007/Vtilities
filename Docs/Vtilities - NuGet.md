@@ -62,7 +62,8 @@ Set [MinVerTagPrefix](https://github.com/adamralph/minver) to `v`.
 Use one version tag per commit. Match the exact spelling from the tag in filenames,
 both manifests and bundle dependencies. For example, `RC.1` stays uppercase in the build.
 [NuGet normalization](https://learn.microsoft.com/nuget/concepts/package-versioning) removes build metadata.
-Feed lookups ignore version case. The tool rejects `+metadata` and other tags that alias the same version.
+[Package downloads](https://learn.microsoft.com/nuget/api/package-base-address-resource) use lowercase versions.
+The tool rejects `+metadata` and other tags that alias the same version.
 
 ## Build and inspect
 
@@ -78,7 +79,8 @@ Put each portable PDB in a separate `.snupkg` next to its `.nupkg`.
 2. Save both file types together as the `packages` artifact of this run.
 3. Before login, download the artifact into an empty `packages` directory.
    Run the Python command for the same profile. It compares the release with the package metadata
-   and writes `digest` to `GITHUB_OUTPUT`. Pass this step output to the next job.
+   and writes `digest` to `GITHUB_OUTPUT`. The digest covers the ordered files and the role of the bundle.
+   Pass this step output to the next job.
 
 For SteamWebApiLib, use one library.
 
@@ -141,6 +143,7 @@ Never rebuild a partial release, move its tag or reuse its version.
 
 Compare the pinned tools with the local scripts on the same stable artifacts without login.
 Compare the package hashes, Source Link results and offline recovery tests.
+The digest format changed. Finish any partial release with its original tool revision.
 Move one library at a time in separate pull requests.
 Keep the release gates and switch all jobs to the same pin together.
 Remove local copies only after the comparison passes.

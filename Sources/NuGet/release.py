@@ -50,7 +50,8 @@ def inspect_packages(version, commit, packages, bundle, folder=Path("packages"))
     if {p.name for p in folder.iterdir()} != {path.name for _, path in paths}:
         raise SystemExit("Expected one package and one symbol package for each library.")
 
-    digest = hashlib.sha256()
+    # The same ordered files can represent a different dependency graph.
+    digest = hashlib.sha256(json.dumps([packages, bundle]).encode())
     for name, path in paths:
         with ZipFile(path) as archive:
             manifests = [item for item in archive.namelist() if item.lower().endswith(".nuspec")]
@@ -82,7 +83,8 @@ def contents(package):
         )
 
 
-def published(path, version, name, timeout):
+def published(path, version, name, timeout, state, protected):
+    """Return True for a match, False for a 404 and None for an inconclusive read."""
     if path.suffix == ".snupkg":
         url = f"https://www.nuget.org/api/v2/symbolpackage/{name}/{version.lower()}"
     else:
@@ -92,9 +94,16 @@ def published(path, version, name, timeout):
     except HTTPError as error:
         if error.code == 404:
             return False
+        if error.code == 429 or 500 <= error.code < 600:
+            return None
         raise
+    except (OSError, HTTPException):
+        return None
 
     with response:
+        if path.name not in protected:
+            record(state, path, "observed")
+            protected.add(path.name)
         try:
             remote = contents(io.BytesIO(response.read()))
         except (OSError, HTTPException, BadZipFile):
@@ -116,26 +125,17 @@ def reconcile(paths, version, state, protected):
             if remaining <= 0:
                 raise SystemExit(f"NuGet did not index or return {path.name}. Keep the artifact and journal.")
             item = (name, path)
-            try:
-                found = published(path, version, name, min(30, remaining))
-                if found is not False and path.name not in protected:
-                    record(state, path, "observed")
-                    protected.add(path.name)
-                if found:
-                    print(f"Verified {path.name}")
+            found = published(path, version, name, min(30, remaining), state, protected)
+            if found:
+                print(f"Verified {path.name}")
+                del pending[item]
+            elif found is None or path.name in protected:
+                pending[item] = 0
+            else:
+                pending[item] += 1
+                if pending[item] >= ABSENCE_READS:
+                    missing.add(path)
                     del pending[item]
-                    continue
-                if path.name not in protected:
-                    pending[item] += 1
-                    if pending[item] >= ABSENCE_READS:
-                        missing.add(path)
-                        del pending[item]
-            except HTTPError as error:
-                if error.code != 429 and not 500 <= error.code < 600:
-                    raise
-                pending[item] = 0
-            except (OSError, HTTPException, BadZipFile):
-                pending[item] = 0
         if pending:
             time.sleep(max(0, min(POLL_INTERVAL, deadline - time.monotonic())))
     return missing
@@ -234,7 +234,7 @@ def main(argv=None):
     paths, digest = inspect_packages(version, commit, args.package, args.bundle)
     if args.publish:
         if digest != os.environ["PACKAGE_DIGEST"]:
-            raise SystemExit("Package files changed after inspection.")
+            raise SystemExit("Package files or release profile changed after inspection.")
         publish(paths, version, args.bundle, digest)
     elif "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
