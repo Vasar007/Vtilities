@@ -1,9 +1,11 @@
 """Compile a consumer and test the file-based verifier without a package feed."""
 
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from zipfile import ZipFile
@@ -69,6 +71,8 @@ class SymbolTests(unittest.TestCase):
             "commit", "-m", "Build the fixture",
         )
         cls.env["GITHUB_SHA"] = run("git", "rev-parse", "HEAD")
+        run("git", "tag", "v3.1.0-RC.1")
+        run("dotnet", "pack", "-c", "Release", "-o", "packages", "-p:Version=3.1.0-RC.1")
         run("dotnet", "pack", "-c", "Release", "-o", "library")
         run(
             "dotnet", "pack", "-c", "Release", "-o", "bundle",
@@ -101,6 +105,28 @@ class SymbolTests(unittest.TestCase):
     def test_tracked_source(self):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_release_cli_inspects_the_actual_prerelease_pair(self):
+        result = self.verify("packages")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        event = self.repo / "release.json"
+        event.write_text(json.dumps({
+            "action": "published",
+            "release": {"tag_name": "v3.1.0-RC.1", "draft": False, "prerelease": True},
+        }), encoding="utf-8")
+        output = self.repo / "output"
+        env = dict(
+            self.env, GITHUB_EVENT_NAME="release", GITHUB_EVENT_PATH=str(event),
+            GITHUB_REF="refs/tags/v3.1.0-RC.1", GITHUB_REF_NAME="v3.1.0-RC.1", GITHUB_OUTPUT=str(output),
+        )
+        command = [sys.executable, "-B", VERIFIER.with_name("release.py"), "--package", "Library"]
+        result = subprocess.run(command, cwd=self.repo, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(output.read_text().strip(), r"^digest=[0-9a-f]{64}$")
+        env["GITHUB_EVENT_NAME"] = "push"
+        rejected = subprocess.run(command, cwd=self.repo, env=env, text=True, capture_output=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("release event", rejected.stderr)
 
     def test_only_the_named_bundle_can_have_no_tracked_source(self):
         self.rejected("No tracked sources", "bundle", "--bundle", "Other")

@@ -3,6 +3,7 @@
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from http.client import IncompleteRead
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,18 +26,35 @@ class ReleaseTests(unittest.TestCase):
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(redirect_stderr(io.StringIO()))
-        self.enterContext(patch.dict(os.environ, GITHUB_SHA=SHA, GITHUB_OUTPUT="output", clear=True))
+        self.enterContext(patch.dict(
+            os.environ, GITHUB_SHA=SHA, GITHUB_OUTPUT="output", GITHUB_RUN_ID="42",
+            GITHUB_EVENT_NAME="release", GITHUB_EVENT_PATH="event.json", clear=True,
+        ))
+        self.enterContext(patch("Sources.NuGet.release_context._require_unique_tag"))
         self.folder = Path("packages")
         self.folder.mkdir()
         self.remote = {}
         self.read = self.enterContext(patch.object(release, "urlopen", side_effect=self.download))
         self.push = self.enterContext(patch.object(release.subprocess, "run", side_effect=self.upload))
-        self.enterContext(patch.object(release.time, "sleep"))
+        self.now = 0
+        self.attempt = 0
+        self.enterContext(patch.object(release.time, "monotonic", new=lambda: self.now))
+        self.enterContext(patch.object(release.time, "sleep", new=self.advance))
 
-    def fixtures(self, single=False):
+    def advance(self, seconds):
+        self.assertGreater(seconds, 0)
+        self.now += seconds
+        self.assertLess(self.now, 7200)
+
+    def fixtures(self, single=False, version=None):
         self.args = STEAM if single else ACOLYTE
-        self.version = "2.0.0" if single else "3.0.0"
+        self.version = version or ("2.0.0" if single else "3.0.0")
         os.environ["GITHUB_REF_NAME"] = f"v{self.version}"
+        os.environ["GITHUB_REF"] = f"refs/tags/v{self.version}"
+        Path("event.json").write_text(json.dumps({
+            "action": "published",
+            "release": {"tag_name": f"v{self.version}", "draft": False, "prerelease": "-" in self.version},
+        }))
         names = ["SteamWebApiLib"] if single else ["Acolyte.CSharp", "Acolyte.FSharp", "Acolyte.NET"]
         self.paths = []
         self.urls = {}
@@ -48,7 +66,7 @@ class ReleaseTests(unittest.TestCase):
                 if suffix == "nupkg":
                     url = f"https://api.nuget.org/v3-flatcontainer/{name}/{self.version}/{path.name}".lower()
                 else:
-                    url = f"https://www.nuget.org/api/v2/symbolpackage/{name}/{self.version}"
+                    url = f"https://www.nuget.org/api/v2/symbolpackage/{name}/{self.version.lower()}"
                 self.urls[path] = url
 
     def archive(self, path, *, commit=SHA, version=None, identity=None, dependencies=None, groups=None):
@@ -57,7 +75,7 @@ class ReleaseTests(unittest.TestCase):
         if path.suffix == ".snupkg":
             package_type = '<packageTypes><packageType name="SymbolsPackage"/></packageTypes>'
         if dependencies is None and name == "Acolyte.NET":
-            dependencies = [("Acolyte.CSharp", "3.0.0"), ("Acolyte.FSharp", "3.0.0")]
+            dependencies = [("Acolyte.CSharp", self.version), ("Acolyte.FSharp", self.version)]
         links = "".join(f'<dependency id="{key}" version="{v}"/>' for key, v in dependencies or [])
         if groups is None:
             groups = f"<group>{links}</group>"
@@ -94,8 +112,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(key, "digest")
         os.environ.update(PACKAGE_DIGEST=digest, NUGET_API_KEY="fixture")
 
-    def publish(self):
-        release.main([*self.args, "--publish"])
+    def publish(self, *options):
+        self.attempt += 1
+        os.environ["GITHUB_RUN_ATTEMPT"] = str(self.attempt)
+        release.main([*self.args, "--publish", *options])
 
     def uploads(self):
         return [Path(call.args[0][3]) for call in self.push.call_args_list]
@@ -114,13 +134,12 @@ class ReleaseTests(unittest.TestCase):
         self.publish()
         self.push.assert_not_called()
 
-    def test_all_libraries_before_symbols_then_repair_only_missing_symbol(self):
+    def test_repair_only_missing_symbol(self):
         self.fixtures()
         self.inspect()
-        self.publish()
-        self.assertEqual(self.uploads(), self.paths)
-        del self.remote[self.urls[self.paths[4]]]
-        self.push.reset_mock()
+        for path in self.paths:
+            if path != self.paths[4]:
+                self.remote[self.urls[path]] = path.read_bytes()
         self.publish()
         self.assertEqual(self.uploads(), [self.paths[4]])
 
@@ -182,11 +201,10 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                 release.main(args)
             self.assertEqual(error.exception.code, 2)
-        for tag in ("2.0.0", "v2.0.0-rc", "v02.0.0"):
-            os.environ["GITHUB_REF_NAME"] = tag
-            with self.subTest(tag=tag), self.assertRaises(SystemExit) as error:
-                release.main(self.args)
-            self.assertEqual(error.exception.code, 2)
+        os.environ["GITHUB_REF_NAME"] = "v2.0.1"
+        with self.assertRaises(SystemExit) as error:
+            release.main(self.args)
+        self.assertEqual(error.exception.code, 2)
 
     def test_each_target_needs_both_dependencies(self):
         self.fixtures()
@@ -210,6 +228,9 @@ class ReleaseTests(unittest.TestCase):
             self.publish()
         self.read.assert_not_called()
         self.push.assert_not_called()
+        os.environ["NUGET_API_KEY"] = "fixture"
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
 
     def test_retry_only_reads_after_successful_push(self):
         self.fixtures(single=True)
@@ -246,7 +267,7 @@ class ReleaseTests(unittest.TestCase):
         self.fixtures(single=True)
         self.inspect()
         self.read.side_effect = HTTPError("url", 503, "Unavailable", {}, None)
-        with self.assertRaises(HTTPError):
+        with self.assertRaisesRegex(SystemExit, "did not index"):
             self.publish()
         self.push.assert_not_called()
 
@@ -279,4 +300,244 @@ class ReleaseTests(unittest.TestCase):
         self.push.side_effect = slow_symbols
         with self.assertRaisesRegex(SystemExit, "did not index"):
             self.publish()
-        self.assertEqual(self.uploads(), self.paths[:4])
+        self.assertEqual(self.uploads(), self.paths)
+        with self.assertRaisesRegex(SystemExit, "did not index"):
+            self.publish()
+        self.assertEqual(self.uploads(), self.paths)
+
+    def test_slow_prerelease_groups_share_the_wait_and_preserve_order(self):
+        self.fixtures(version="3.1.0-RC.1")
+        self.urls[self.paths[0]] = (
+            "https://api.nuget.org/v3-flatcontainer/acolyte.csharp/3.1.0-rc.1/acolyte.csharp.3.1.0-rc.1.nupkg"
+        )
+        self.urls[self.paths[3]] = "https://www.nuget.org/api/v2/symbolpackage/Acolyte.CSharp/3.1.0-rc.1"
+        self.inspect()
+        delays = [600, 480, 420, 360, 540, 600]
+        visible = {}
+        pushed = []
+
+        def accept(command):
+            path = Path(command[3])
+            visible[self.urls[path]] = self.now + delays[self.paths.index(path)]
+            pushed.append(self.now)
+            return self.upload(command)
+
+        def delayed(url, timeout):
+            if url in visible and self.now < visible[url]:
+                raise HTTPError(url, 404, "Pending", {}, None)
+            return self.download(url, timeout)
+
+        self.push.side_effect = accept
+        self.read.side_effect = delayed
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
+        self.assertLess(pushed[1], visible[self.urls[self.paths[0]]])
+        self.assertGreaterEqual(pushed[2], max(visible[self.urls[p]] for p in self.paths[:2]))
+        self.assertGreaterEqual(pushed[3], visible[self.urls[self.paths[2]]])
+        self.assertGreaterEqual(self.now, max(visible.values()))
+        self.assertLess(self.now, 45 * 60)
+        self.push.reset_mock()
+        self.publish()
+        self.push.assert_not_called()
+
+    def test_prerelease_bundle_rejects_stable_dependency_and_wrong_case(self):
+        self.fixtures(version="3.1.0-preview.7")
+        for path in (self.paths[2], self.paths[5]):
+            for version in ("3.1.0", "3.1.0-Preview.7", "3.1.0-preview.7+other"):
+                with self.subTest(path=path, version=version):
+                    self.archive(path, dependencies=[("Acolyte.CSharp", self.version), ("Acolyte.FSharp", version)])
+                    with self.assertRaisesRegex(SystemExit, "bundle dependencies"):
+                        release.main(self.args)
+                    self.archive(path)
+
+    def test_temporary_absence_does_not_hide_last_symbol_conflict(self):
+        self.fixtures(version="3.1.0-beta.2")
+        self.inspect()
+        last = self.urls[self.paths[-1]]
+        self.remote[last] = self.paths[0].read_bytes()
+        failures = iter([404, 429, 404, 503, 404])
+
+        def intermittent(url, timeout):
+            if url == last and (code := next(failures, None)):
+                raise HTTPError(url, code, "Temporary", {}, None)
+            return self.download(url, timeout)
+
+        self.read.side_effect = intermittent
+        with self.assertRaisesRegex(SystemExit, "different contents"):
+            self.publish()
+        self.push.assert_not_called()
+        self.assertGreater(self.now, 0)
+
+    def test_retry_after_lost_reply_waits_for_visibility_before_any_write(self):
+        self.fixtures(version="3.1.0-beta.2")
+        self.inspect()
+        first = self.paths[0]
+
+        def interrupted(command):
+            self.upload(command)
+            raise ConnectionResetError
+
+        self.push.side_effect = interrupted
+        with self.assertRaises(ConnectionResetError):
+            self.publish()
+        ready = self.now + 8 * 60
+
+        def delayed(url, timeout):
+            if url == self.urls[first] and self.now < ready:
+                raise HTTPError(url, 404, "Pending", {}, None)
+            return self.download(url, timeout)
+
+        def resumed(command):
+            self.assertGreaterEqual(self.now, ready)
+            return self.upload(command)
+
+        self.read.side_effect = delayed
+        self.push.side_effect = resumed
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
+
+    def test_missing_or_unrelated_recovery_journal_stops_publication(self):
+        self.fixtures(single=True)
+        self.inspect()
+        self.attempt = 1
+        with self.assertRaisesRegex(SystemExit, "Restore"):
+            self.publish()
+        self.attempt = 0
+        self.read.side_effect = HTTPError("url", 403, "", {}, None)
+        with self.assertRaises(HTTPError):
+            self.publish()
+        os.environ["GITHUB_RUN_ID"] = "43"
+        with self.assertRaisesRegex(SystemExit, "journal does not match"):
+            self.publish()
+        self.push.assert_not_called()
+
+    def test_no_new_write_at_key_deadline_and_retry_with_fresh_key(self):
+        self.fixtures()
+        self.inspect()
+
+        def stalled(command):
+            result = self.upload(command)
+            # The next file needs two 15-second pauses to establish absence.
+            self.now = 50 * 60 - 30
+            return result
+
+        self.push.side_effect = stalled
+        with self.assertRaisesRegex(SystemExit, "fresh key"):
+            self.publish()
+        self.assertEqual(self.now, 50 * 60)
+        self.assertEqual(self.uploads(), self.paths[:1])
+        self.push.side_effect = self.upload
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
+
+    def skipped_report(self, attempt, **changes):
+        job = dict(
+            name="publish", run_id=42, run_attempt=attempt, head_sha=SHA, status="completed",
+            steps=[dict(name="Publish missing packages", status="completed", conclusion="skipped")],
+        )
+        report = Path(f"jobs-{attempt}.json")
+        report.write_text(json.dumps({"jobs": [job | changes], "total_count": 1}))
+        return str(report)
+
+    def test_skipped_attempt_preserves_prior_uncertain_upload(self):
+        self.fixtures()
+        self.inspect()
+        self.push.side_effect = ConnectionResetError
+        with self.assertRaises(ConnectionResetError):
+            self.publish()
+        self.attempt = 2
+        with self.assertRaisesRegex(SystemExit, "Restore"):
+            self.publish()
+        self.attempt = 2
+        self.push.side_effect = self.upload
+        first = self.paths[0]
+        ready = self.now + 8 * 60
+
+        def delayed(url, timeout):
+            if url == self.urls[first] and self.now >= ready:
+                return io.BytesIO(first.read_bytes())
+            return self.download(url, timeout)
+
+        self.read.side_effect = delayed
+        self.publish("--skipped-jobs", self.skipped_report(2))
+        self.assertEqual(self.uploads(), self.paths)
+
+    def test_only_complete_skip_evidence_for_this_attempt_can_bridge_a_gap(self):
+        self.fixtures(single=True)
+        self.inspect()
+        failed = dict(name="Publish missing packages", status="completed", conclusion="failure")
+        for change in (dict(run_id=43), dict(run_attempt=2), dict(run_attempt=True), dict(head_sha="0" * 40),
+                       dict(steps=[]), dict(steps=[failed]), dict(name="build")):
+            self.attempt = 1
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "skipped"):
+                self.publish("--skipped-jobs", self.skipped_report(1, **change))
+        self.push.assert_not_called()
+        self.read.assert_not_called()
+        self.attempt = 2
+        self.publish("--skipped-jobs", self.skipped_report(2), "--skipped-jobs", self.skipped_report(1))
+        self.assertEqual(self.uploads(), self.paths)
+        with self.assertRaisesRegex(SystemExit, "existing journal"):
+            self.publish("--skipped-jobs", self.skipped_report(3))
+
+    def test_late_conflict_during_indexing_is_fatal(self):
+        self.fixtures(single=True)
+        self.inspect()
+
+        def replaced(command):
+            result = self.upload(command)
+            self.remote[self.urls[self.paths[0]]] = self.paths[-1].read_bytes()
+            return result
+
+        self.push.side_effect = replaced
+        with self.assertRaisesRegex(SystemExit, "different contents"):
+            self.publish()
+        self.assertEqual(self.uploads(), self.paths[:1])
+
+    def test_conflict_then_persistent_404_never_allows_upload(self):
+        self.fixtures()
+        self.inspect()
+        self.remote[self.urls[self.paths[-1]]] = self.paths[0].read_bytes()
+        with self.assertRaisesRegex(SystemExit, "different contents"):
+            self.publish()
+        self.remote.clear()
+        for _ in range(2):
+            with self.assertRaisesRegex(SystemExit, "did not index"):
+                self.publish()
+        self.push.assert_not_called()
+
+    def test_journal_failure_is_not_a_retryable_network_error(self):
+        self.fixtures(single=True)
+        self.inspect()
+        self.remote[self.urls[self.paths[0]]] = self.paths[0].read_bytes()
+        with patch.object(os, "fsync", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "disk full"):
+            self.publish()
+        self.push.assert_not_called()
+
+    def test_cannot_drop_bundle_role_after_inspection(self):
+        self.fixtures()
+        self.inspect()
+        self.args = [*ACOLYTE[:-2], "--package", "Acolyte.NET"]
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.publish()
+        self.read.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_partial_download_then_404_is_not_absence(self):
+        self.fixtures(single=True)
+        self.inspect()
+        original = self.urls[self.paths[0]]
+        attempts = 0
+
+        def interrupted(url, timeout):
+            nonlocal attempts
+            if url == original:
+                attempts += 1
+                if attempts == 1:
+                    return io.BytesIO(b"cut archive")
+                if attempts > 9:
+                    return io.BytesIO(self.paths[0].read_bytes())
+            return self.download(url, timeout)
+
+        self.read.side_effect = interrupted
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths[1:])

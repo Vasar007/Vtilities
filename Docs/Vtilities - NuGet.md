@@ -1,5 +1,10 @@
 # NuGet releases
 
+- [Pin the tools](#pin-the-tools) to the same commit in every job.
+- [Select a release](#select-a-release) from a stable or prerelease tag.
+- [Build and inspect](#build-and-inspect) the exact archives before login.
+- [Publish and recover](#publish-and-recover) with the original artifact and an upload journal.
+
 Use the [symbol verifier](../Sources/NuGet/VerifySymbols.cs) in the build
 and the [release tool](../Sources/NuGet/release.py) in separate inspection and publication jobs.
 Git and the .NET SDK 10 or later let the verifier read the actual DLL, portable PDB and tracked sources.
@@ -25,6 +30,43 @@ The pin fixes the code that runs with the temporary key. A second checkout keeps
 the release workflow and its identity in the library repository.
 Review each pin update in a pull request. To roll back, restore the previous pin for future releases.
 
+## Select a release
+
+Use the [published event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release).
+It also covers a prerelease that starts as a draft. A tag push alone must never start publication.
+
+```yaml
+on:
+  release:
+    types: [published]
+```
+
+In the release workflow, remove the stable-only tag expression and the condition that excludes prereleases.
+Keep the draft guard. For inspection and publication, fetch the library with `fetch-depth: 0` and all tags.
+The [release guard](../Sources/NuGet/release_context.py) reads the payload at `GITHUB_EVENT_PATH`.
+It compares the event, tag, `GITHUB_REF`, `GITHUB_REF_NAME`, `GITHUB_SHA` and local Git history.
+Resolve the full tag ref in the caller. Never interpolate a tag into shell code.
+
+| GitHub prerelease flag | Examples |
+| --- | --- |
+| False | `v3.1.0` |
+| True | `v3.1.0-alpha`, `v3.1.0-beta.2`, `v3.1.0-rc.1`, `v3.1.0-preview.7`, `v3.1.0-Test-X.0` |
+
+Use lowercase `v` and three numbers. Each must fit a signed 32-bit integer.
+Follow [SemVer 2](https://semver.org/spec/v2.0.0.html#spec-item-9) for suffixes.
+Use nonempty identifiers with ASCII letters, digits or hyphens. Separate them with dots.
+Core numbers and numeric identifiers cannot have leading zeros.
+Use a valid Git ref and keep the [version](https://learn.microsoft.com/nuget/reference/nuspec#version) within 64 characters.
+
+Set [MinVerTagPrefix](https://github.com/adamralph/minver) to `v`.
+Use one version tag per commit. To promote a release candidate to stable, tag a new commit
+after its push build passes. MinVer can select a different version on a commit with two tags.
+Match the exact spelling from the tag in filenames,
+both manifests and bundle dependencies. For example, `RC.1` stays uppercase in the build.
+[NuGet normalization](https://learn.microsoft.com/nuget/concepts/package-versioning) removes build metadata.
+[Package downloads](https://learn.microsoft.com/nuget/api/package-base-address-resource) use lowercase versions.
+The tool rejects `+metadata` and other tags that alias the same version.
+
 ## Build and inspect
 
 Run commands from the library root. GitHub supplies `GITHUB_REPOSITORY` and `GITHUB_SHA`.
@@ -38,8 +80,9 @@ Put each portable PDB in a separate `.snupkg` next to its `.nupkg`.
    Only the named bundle can lack tracked sources.
 2. Save both file types together as the `packages` artifact of this run.
 3. Before login, download the artifact into an empty `packages` directory.
-   Run the Python command for the same profile. It reads the stable tag from `GITHUB_REF_NAME`
-   and writes `digest` to `GITHUB_OUTPUT`. Pass this step output to the next job.
+   Run the Python command for the same profile. It compares the release with the package metadata
+   and writes `digest` to `GITHUB_OUTPUT`. The digest covers the ordered files and the role of the bundle.
+   Pass this step output to the next job.
 
 For SteamWebApiLib, use one library.
 
@@ -58,29 +101,70 @@ python .tools/Sources/NuGet/release.py --package Acolyte.CSharp --package Acolyt
 
 ## Publish and recover
 
-Keep the release gates in the caller. Require a published stable release with a `vMAJOR.MINOR.PATCH` tag.
+Keep the branch and build gates in the caller for both release types.
 The tag and the tip of `master` must point to the same commit.
 Require a successful push build for that commit. Rebuild the tag before inspection.
 Serialize runs per tag. Recheck the tag before login.
 Grant OIDC access only to the publish job in the protected `nuget` environment.
 
-Download the same artifact again. Set `PACKAGE_DIGEST` from inspection and
+Download the same artifact again. Restore the [journal](#restore-the-journal) before a retry.
+Set `PACKAGE_DIGEST` from inspection and
 `NUGET_API_KEY` from NuGet login for the upload step only.
 Repeat the Python command with `--publish`. This sends real packages to nuget.org.
 The tool compares the digest and all existing archives before the first write.
-Only the repository signature can differ. Libraries go first with `--no-symbols`,
-then the separate symbol packages. Each upload waits for the index.
+Only the repository signature can differ. A conflict stops the run.
+Send independent libraries in order with `--no-symbols`, then the bundle, then the separate symbol packages.
+Each group waits together for the index before the next group starts.
+An accepted upload still needs a matching download.
 
-After an ambiguous result, wait for indexing and inspect NuGet.
-Rerun only the failed publish job with its original artifact and digest.
-A retry sends only missing files. If contents differ, stop.
+Indexing took about eight minutes in a release. Each group gets 15 minutes for visibility.
+The tool pauses 15 seconds between reads on 404, 429, server errors and interrupted downloads.
+Only a file with no prior attempt or evidence on the feed can qualify after three consecutive 404 responses.
+The tool repeats the lookup before upload. A temporary 404 after acceptance triggers reads only.
+
+Request the [one-hour key](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing) immediately before publication.
+The tool stops new uploads after 50 minutes to leave time for the last request.
+Allow time for the remaining reads and journal upload in the job timeout.
+
+## Restore the journal
+
+The tool creates `nuget-publish-N.jsonl` in the workspace root, where N is `GITHUB_RUN_ATTEMPT`.
+It records each attempt before the push and acceptance after success. It stores no key.
+Keep it separate from the package artifact.
+
+1. In a step with `if: always()`, save the journal as an artifact unique to the run and attempt.
+2. Rerun only the failed publish job with the original artifact, digest and a fresh key.
+   Download the preceding attempt's journal from the same run to the workspace root.
+3. If the journal is missing or the run or digest differs, stop and investigate.
+   A lost reply can mean that NuGet accepted the upload. The tool only reads files with a recorded attempt.
+   If NuGet rejected a file, get evidence from the registry before any manual recovery.
+
 Never rebuild a partial release, move its tag or reuse its version.
+Stay in the same workflow run. A new run starts without the history of previous uploads.
+
+### Recover after a skipped step
+
+Name the job `publish` and the upload step `Publish missing packages`.
+If the step never ran, the attempt can lack a journal. Fetch the complete
+[jobs response for that attempt](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+with `actions: read` before login. Use a fresh file in the runner's temporary directory.
+
+```bash
+gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/2/jobs?per_page=100" > "$RUNNER_TEMP/jobs-2.json"
+```
+
+If attempt 2 skipped the upload step, restore journal 1 on attempt 3.
+Add `--skipped-jobs "$RUNNER_TEMP/jobs-2.json"` to the publish command.
+For consecutive gaps, repeat the option from newest to oldest.
+Use only the response from GitHub for the current run. Never use a report from the source tree or a package.
+The run, attempt and commit must match. The tool requires a completed job and an explicit
+`skipped` result for that step. Missing data, a failed step or a lost upload reply cannot authorize a skip.
 
 ## Move an existing workflow
 
-After both libraries publish successfully with their current scripts,
-compare the pinned tools with the local scripts on the same artifacts without login.
-Compare the digest, Source Link results and offline recovery tests.
+Compare the pinned tools with the local scripts on the same stable artifacts without login.
+Compare the package hashes, Source Link results and offline recovery tests.
+The digest format changed. Finish any partial release with its original tool revision.
 Move one library at a time in separate pull requests.
 Keep the release gates and switch all jobs to the same pin together.
 Remove local copies only after the comparison passes.
