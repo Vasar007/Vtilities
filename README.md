@@ -15,6 +15,7 @@ Clone this repository and open PowerShell in its root folder.
 
 The default target is the local machine. Updates use the native clients that you already installed.
 See [Installation](Docs/Vtilities%20-%20Installation.md) to add WSL or SSH targets.
+For .NET libraries, see [NuGet releases](Docs/Vtilities%20-%20NuGet.md) to validate packages and resume a partial upload.
 
 ## Commands
 
