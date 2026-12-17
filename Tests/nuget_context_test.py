@@ -102,6 +102,21 @@ class ReleaseContextTests(unittest.TestCase):
                 self.event(tag, prerelease="-" in tag)
                 release_version(self.commit)
 
+    def test_exact_package_version_limits(self):
+        version = "2147483647.0.0-" + "x" * 49
+        self.assertEqual(len(version), 64)
+        self.event("v" + version, prerelease=True)
+        self.git("tag", "v" + version)
+        self.assertEqual(release_version(self.commit), version)
+
+    def test_tag_name_must_be_text(self):
+        self.event("v1.0.0")
+        payload = json.loads(Path("event.json").read_bytes())
+        payload["release"]["tag_name"] = 100
+        Path("event.json").write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Expected a v tag"):
+            release_version(self.commit)
+
     def test_tag_on_another_commit_or_a_wrong_checkout_stops_inspection(self):
         self.event("v1.0.0")
         self.git("tag", "v1.0.0")

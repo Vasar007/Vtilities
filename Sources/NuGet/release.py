@@ -141,21 +141,45 @@ def reconcile(paths, version, state, protected):
     return missing
 
 
-def journal(paths, digest):
+def require_skipped_publish(report, run, attempt):
+    """Only a completed, explicitly skipped upload step can explain a missing journal."""
+    try:
+        page = json.loads(report.read_bytes())
+        jobs = page["jobs"]
+        job, = (item for item in jobs if item["name"] == "publish")
+        step, = (item for item in job["steps"] if item["name"] == "Publish missing packages")
+        if (type(page["total_count"]) is int and page["total_count"] == len(jobs)
+                and type(job["run_id"]) is int and str(job["run_id"]) == run
+                and type(job["run_attempt"]) is int and job["run_attempt"] == attempt
+                and job["head_sha"] == os.environ["GITHUB_SHA"]
+                and job["status"] == step["status"] == "completed" and step["conclusion"] == "skipped"):
+            return
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise SystemExit(f"Cannot establish skipped publication from {report}.") from error
+    raise SystemExit(f"No proof of a skipped publish step in attempt {attempt}.")
+
+
+def journal(paths, digest, skipped_jobs):
     run = os.environ["GITHUB_RUN_ID"]
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
     if not run.isdecimal() or attempt < 1:
         raise SystemExit("Invalid GitHub run or attempt.")
     identity = {"run": run, "digest": digest}
     protected = set()
-    if attempt > 1:
-        previous = Path(f"nuget-publish-{attempt - 1}.jsonl")
+    prior = attempt - 1
+    for report in skipped_jobs:
+        if prior < 1 or Path(f"nuget-publish-{prior}.jsonl").exists():
+            raise SystemExit("Cannot skip an existing journal or cross the first attempt.")
+        require_skipped_publish(report, run, prior)
+        prior -= 1
+    if prior:
+        previous = Path(f"nuget-publish-{prior}.jsonl")
         if not previous.is_file():
             raise SystemExit("Restore the previous publication journal before retrying.")
         lines = previous.read_text(encoding="utf-8").splitlines()
         header = json.loads(lines[0]) if lines else {}
         protected = set(header.pop("previous", []))
-        if header != dict(identity, attempt=attempt - 1):
+        if header != dict(identity, attempt=prior):
             raise SystemExit("Publication journal does not match this run and artifact.")
         protected.update(json.loads(line)["file"] for line in lines[1:])
         if not protected.issubset({path.name for _, path in paths}):
@@ -174,12 +198,12 @@ def record(state, path, status):
     print(f"{status}: {path.name}", flush=True)
 
 
-def publish(paths, version, bundle, digest):
+def publish(paths, version, bundle, digest, skipped_jobs):
     stop_writes = time.monotonic() + WRITE_WINDOW
+    state, protected = journal(paths, digest, skipped_jobs)
     key = os.environ.get("NUGET_API_KEY")
     if not key:
         raise SystemExit("Set NUGET_API_KEY for publication.")
-    state, protected = journal(paths, digest)
     missing = reconcile(paths, version, state, protected)
 
     libraries = [item for item in paths if item[1].suffix == ".nupkg"]
@@ -219,7 +243,11 @@ def main(argv=None):
     parser.add_argument("--package", required=True, action="append", help="Library ID, in upload order")
     parser.add_argument("--bundle", help="Package that depends on all and only the listed libraries")
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--skipped-jobs", type=Path, action="append", default=[],
+                        help="GitHub jobs response for a skipped publish step, newest attempt first")
     args = parser.parse_args(argv)
+    if args.skipped_jobs and not args.publish:
+        parser.error("--skipped-jobs requires --publish.")
     names = args.package + ([] if args.bundle is None else [args.bundle])
     if any(not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name) for name in names):
         parser.error("Expected package IDs without paths.")
@@ -235,7 +263,7 @@ def main(argv=None):
     if args.publish:
         if digest != os.environ["PACKAGE_DIGEST"]:
             raise SystemExit("Package files or release profile changed after inspection.")
-        publish(paths, version, args.bundle, digest)
+        publish(paths, version, args.bundle, digest, args.skipped_jobs)
     elif "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print(f"digest={digest}", file=output)

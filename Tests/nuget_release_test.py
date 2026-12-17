@@ -112,10 +112,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(key, "digest")
         os.environ.update(PACKAGE_DIGEST=digest, NUGET_API_KEY="fixture")
 
-    def publish(self):
+    def publish(self, *options):
         self.attempt += 1
         os.environ["GITHUB_RUN_ATTEMPT"] = str(self.attempt)
-        release.main([*self.args, "--publish"])
+        release.main([*self.args, "--publish", *options])
 
     def uploads(self):
         return [Path(call.args[0][3]) for call in self.push.call_args_list]
@@ -201,11 +201,10 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                 release.main(args)
             self.assertEqual(error.exception.code, 2)
-        for tag in ("2.0.0", "v2.0.0-rc", "v02.0.0"):
-            os.environ["GITHUB_REF_NAME"] = tag
-            with self.subTest(tag=tag), self.assertRaises(SystemExit) as error:
-                release.main(self.args)
-            self.assertEqual(error.exception.code, 2)
+        os.environ["GITHUB_REF_NAME"] = "v2.0.1"
+        with self.assertRaises(SystemExit) as error:
+            release.main(self.args)
+        self.assertEqual(error.exception.code, 2)
 
     def test_each_target_needs_both_dependencies(self):
         self.fixtures()
@@ -229,6 +228,9 @@ class ReleaseTests(unittest.TestCase):
             self.publish()
         self.read.assert_not_called()
         self.push.assert_not_called()
+        os.environ["NUGET_API_KEY"] = "fixture"
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
 
     def test_retry_only_reads_after_successful_push(self):
         self.fixtures(single=True)
@@ -305,6 +307,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_slow_prerelease_groups_share_the_wait_and_preserve_order(self):
         self.fixtures(version="3.1.0-RC.1")
+        self.urls[self.paths[0]] = (
+            "https://api.nuget.org/v3-flatcontainer/acolyte.csharp/3.1.0-rc.1/acolyte.csharp.3.1.0-rc.1.nupkg"
+        )
+        self.urls[self.paths[3]] = "https://www.nuget.org/api/v2/symbolpackage/Acolyte.CSharp/3.1.0-rc.1"
         self.inspect()
         delays = [600, 480, 420, 360, 540, 600]
         visible = {}
@@ -405,19 +411,73 @@ class ReleaseTests(unittest.TestCase):
             self.publish()
         self.push.assert_not_called()
 
-    def test_no_new_write_near_key_expiry(self):
+    def test_no_new_write_at_key_deadline_and_retry_with_fresh_key(self):
         self.fixtures()
         self.inspect()
 
         def stalled(command):
             result = self.upload(command)
-            self.advance(55 * 60)
+            # The next file needs two 15-second pauses to establish absence.
+            self.now = 50 * 60 - 30
             return result
 
         self.push.side_effect = stalled
         with self.assertRaisesRegex(SystemExit, "fresh key"):
             self.publish()
+        self.assertEqual(self.now, 50 * 60)
         self.assertEqual(self.uploads(), self.paths[:1])
+        self.push.side_effect = self.upload
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
+
+    def skipped_report(self, attempt, **changes):
+        job = dict(
+            name="publish", run_id=42, run_attempt=attempt, head_sha=SHA, status="completed",
+            steps=[dict(name="Publish missing packages", status="completed", conclusion="skipped")],
+        )
+        report = Path(f"jobs-{attempt}.json")
+        report.write_text(json.dumps({"jobs": [job | changes], "total_count": 1}))
+        return str(report)
+
+    def test_skipped_attempt_preserves_prior_uncertain_upload(self):
+        self.fixtures()
+        self.inspect()
+        self.push.side_effect = ConnectionResetError
+        with self.assertRaises(ConnectionResetError):
+            self.publish()
+        self.attempt = 2
+        with self.assertRaisesRegex(SystemExit, "Restore"):
+            self.publish()
+        self.attempt = 2
+        self.push.side_effect = self.upload
+        first = self.paths[0]
+        ready = self.now + 8 * 60
+
+        def delayed(url, timeout):
+            if url == self.urls[first] and self.now >= ready:
+                return io.BytesIO(first.read_bytes())
+            return self.download(url, timeout)
+
+        self.read.side_effect = delayed
+        self.publish("--skipped-jobs", self.skipped_report(2))
+        self.assertEqual(self.uploads(), self.paths)
+
+    def test_only_complete_skip_evidence_for_this_attempt_can_bridge_a_gap(self):
+        self.fixtures(single=True)
+        self.inspect()
+        failed = dict(name="Publish missing packages", status="completed", conclusion="failure")
+        for change in (dict(run_id=43), dict(run_attempt=2), dict(run_attempt=True), dict(head_sha="0" * 40),
+                       dict(steps=[]), dict(steps=[failed]), dict(name="build")):
+            self.attempt = 1
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "skipped"):
+                self.publish("--skipped-jobs", self.skipped_report(1, **change))
+        self.push.assert_not_called()
+        self.read.assert_not_called()
+        self.attempt = 2
+        self.publish("--skipped-jobs", self.skipped_report(2), "--skipped-jobs", self.skipped_report(1))
+        self.assertEqual(self.uploads(), self.paths)
+        with self.assertRaisesRegex(SystemExit, "existing journal"):
+            self.publish("--skipped-jobs", self.skipped_report(3))
 
     def test_late_conflict_during_indexing_is_fatal(self):
         self.fixtures(single=True)

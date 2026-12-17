@@ -59,7 +59,9 @@ Core numbers and numeric identifiers cannot have leading zeros.
 Use a valid Git ref and keep the [version](https://learn.microsoft.com/nuget/reference/nuspec#version) within 64 characters.
 
 Set [MinVerTagPrefix](https://github.com/adamralph/minver) to `v`.
-Use one version tag per commit. Match the exact spelling from the tag in filenames,
+Use one version tag per commit. To promote a release candidate to stable, tag a new commit
+after its push build passes. MinVer can select a different version on a commit with two tags.
+Match the exact spelling from the tag in filenames,
 both manifests and bundle dependencies. For example, `RC.1` stays uppercase in the build.
 [NuGet normalization](https://learn.microsoft.com/nuget/concepts/package-versioning) removes build metadata.
 [Package downloads](https://learn.microsoft.com/nuget/api/package-base-address-resource) use lowercase versions.
@@ -138,6 +140,25 @@ Keep it separate from the package artifact.
    If NuGet rejected a file, get evidence from the registry before any manual recovery.
 
 Never rebuild a partial release, move its tag or reuse its version.
+Stay in the same workflow run. A new run starts without the history of previous uploads.
+
+### Recover after a skipped step
+
+Name the job `publish` and the upload step `Publish missing packages`.
+If the step never ran, the attempt can lack a journal. Fetch the complete
+[jobs response for that attempt](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+with `actions: read` before login. Use a fresh file in the runner's temporary directory.
+
+```bash
+gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/2/jobs?per_page=100" > "$RUNNER_TEMP/jobs-2.json"
+```
+
+If attempt 2 skipped the upload step, restore journal 1 on attempt 3.
+Add `--skipped-jobs "$RUNNER_TEMP/jobs-2.json"` to the publish command.
+For consecutive gaps, repeat the option from newest to oldest.
+Use only the response from GitHub for the current run. Never use a report from the source tree or a package.
+The run, attempt and commit must match. The tool requires a completed job and an explicit
+`skipped` result for that step. Missing data, a failed step or a lost upload reply cannot authorize a skip.
 
 ## Move an existing workflow
 
