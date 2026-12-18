@@ -142,21 +142,25 @@ def reconcile(paths, version, state, protected):
 
 
 def require_skipped_publish(report, run, attempt):
-    """Only a completed, explicitly skipped upload step can explain a missing journal."""
+    """GitHub must explicitly mark the job or its upload step as skipped."""
     try:
         page = json.loads(report.read_bytes())
         jobs = page["jobs"]
         job, = (item for item in jobs if item["name"] == "publish")
-        step, = (item for item in job["steps"] if item["name"] == "Publish missing packages")
+        if job["steps"] == []:
+            skipped = job.get("conclusion") == "skipped"
+        else:
+            step, = (item for item in job["steps"] if item["name"] == "Publish missing packages")
+            skipped = step["status"] == "completed" and step["conclusion"] == "skipped"
         if (type(page["total_count"]) is int and page["total_count"] == len(jobs)
                 and type(job["run_id"]) is int and str(job["run_id"]) == run
                 and type(job["run_attempt"]) is int and job["run_attempt"] == attempt
                 and job["head_sha"] == os.environ["GITHUB_SHA"]
-                and job["status"] == step["status"] == "completed" and step["conclusion"] == "skipped"):
+                and job["status"] == "completed" and skipped):
             return
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"Cannot establish skipped publication from {report}.") from error
-    raise SystemExit(f"No proof of a skipped publish step in attempt {attempt}.")
+    raise SystemExit(f"No proof of a skipped publish job or upload step in attempt {attempt}.")
 
 
 def journal(paths, digest, skipped_jobs):
@@ -244,7 +248,7 @@ def main(argv=None):
     parser.add_argument("--bundle", help="Package that depends on all and only the listed libraries")
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--skipped-jobs", type=Path, action="append", default=[],
-                        help="GitHub jobs response for a skipped publish step, newest attempt first")
+                        help="GitHub jobs response for a skipped job or upload step, newest attempt first")
     args = parser.parse_args(argv)
     if args.skipped_jobs and not args.publish:
         parser.error("--skipped-jobs requires --publish.")

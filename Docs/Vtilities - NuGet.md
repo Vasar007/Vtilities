@@ -157,8 +157,10 @@ If attempt 2 skipped the upload step, restore journal 1 on attempt 3.
 Add `--skipped-jobs "$RUNNER_TEMP/jobs-2.json"` to the publish command.
 For consecutive gaps, repeat the option from newest to oldest.
 Use only the response from GitHub for the current run. Never use a report from the source tree or a package.
-The run, attempt and commit must match. The tool requires a completed job and an explicit
-`skipped` result for that step. Missing data, a failed step or a lost upload reply cannot authorize a skip.
+The run, attempt and commit must match. The job must be complete.
+If an earlier build failed and the job has an empty step list, the job itself must have the result `skipped`.
+Otherwise the upload step must have that result.
+A missing job, a failed upload or a lost reply cannot authorize a skip.
 
 ## Move an existing workflow
 
