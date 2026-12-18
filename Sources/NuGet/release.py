@@ -160,7 +160,7 @@ def require_skipped_publish(report, run, attempt):
             return
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"Cannot establish skipped publication from {report}.") from error
-    raise SystemExit(f"No proof of a skipped publish step in attempt {attempt}.")
+    raise SystemExit(f"No proof of a skipped publish job or upload step in attempt {attempt}.")
 
 
 def journal(paths, digest, skipped_jobs):
@@ -248,7 +248,7 @@ def main(argv=None):
     parser.add_argument("--bundle", help="Package that depends on all and only the listed libraries")
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--skipped-jobs", type=Path, action="append", default=[],
-                        help="GitHub jobs response for a skipped publish step, newest attempt first")
+                        help="GitHub jobs response for a skipped job or upload step, newest attempt first")
     args = parser.parse_args(argv)
     if args.skipped_jobs and not args.publish:
         parser.error("--skipped-jobs requires --publish.")

@@ -469,6 +469,31 @@ class ReleaseTests(unittest.TestCase):
         self.publish("--skipped-jobs", self.skipped_report(1, conclusion="skipped", steps=[]))
         self.assertEqual(self.uploads(), self.paths)
 
+    def test_skipped_job_does_not_clear_an_earlier_attempt(self):
+        self.fixtures(single=True)
+        self.inspect()
+        self.push.side_effect = ConnectionResetError
+        with self.assertRaises(ConnectionResetError):
+            self.publish()
+        self.attempt = 2
+        self.push.side_effect = self.upload
+        with self.assertRaisesRegex(SystemExit, "did not index"):
+            self.publish("--skipped-jobs", self.skipped_report(2, conclusion="skipped", steps=[]))
+        self.assertEqual(self.uploads(), self.paths[:1])
+
+    def test_partial_or_ambiguous_jobs_report_cannot_prove_a_skip(self):
+        self.fixtures(single=True)
+        self.inspect()
+        report = Path(self.skipped_report(1, conclusion="skipped", steps=[]))
+        job, = json.loads(report.read_bytes())["jobs"]
+        for jobs in ([job], [job, job]):
+            self.attempt = 1
+            report.write_text(json.dumps({"jobs": jobs, "total_count": 2}))
+            with self.subTest(jobs=jobs), self.assertRaisesRegex(SystemExit, "skipped"):
+                self.publish("--skipped-jobs", str(report))
+        self.read.assert_not_called()
+        self.push.assert_not_called()
+
     def test_job_skip_requires_complete_matching_evidence(self):
         self.fixtures(single=True)
         self.inspect()
