@@ -462,6 +462,29 @@ class ReleaseTests(unittest.TestCase):
         self.publish("--skipped-jobs", self.skipped_report(2))
         self.assertEqual(self.uploads(), self.paths)
 
+    def test_skipped_job_without_steps_allows_the_first_upload(self):
+        self.fixtures(single=True)
+        self.inspect()
+        self.attempt = 1
+        self.publish("--skipped-jobs", self.skipped_report(1, conclusion="skipped", steps=[]))
+        self.assertEqual(self.uploads(), self.paths)
+
+    def test_job_skip_requires_complete_matching_evidence(self):
+        self.fixtures(single=True)
+        self.inspect()
+        ran = dict(name="Publish missing packages", status="completed", conclusion="success")
+        for change in (
+            dict(conclusion="cancelled"), dict(conclusion="failure"), dict(conclusion="success"),
+            dict(status="in_progress"), dict(run_id=43), dict(run_attempt=2), dict(head_sha="0" * 40),
+            dict(name="build"), dict(steps=[ran]), dict(steps=None),
+        ):
+            self.attempt = 1
+            report = self.skipped_report(1, **({"conclusion": "skipped", "steps": []} | change))
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "skipped"):
+                self.publish("--skipped-jobs", report)
+        self.push.assert_not_called()
+        self.read.assert_not_called()
+
     def test_only_complete_skip_evidence_for_this_attempt_can_bridge_a_gap(self):
         self.fixtures(single=True)
         self.inspect()
