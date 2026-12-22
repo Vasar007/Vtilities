@@ -25,6 +25,14 @@ Tests use temporary files, fake clients and generated video.
 The Linux transport test drops a reply after an update. It verifies that the next request only reads the version.
 Do not use a real host or an account token in a test.
 
+## Client command parameters
+
+[Wrapper.Tests.ps1](../Tests/Wrapper.Tests.ps1) reads the four client commands and
+[the shared runner](../Sources/AiCli/Run.ps1) without running them.
+It compares parameter names, types, ranges and allowed values.
+If a command deliberately omits an option, list it in that command's `Omit` array.
+Keep tests for defaults and argument forwarding separate.
+
 ## Required checks
 
 | Job | Scope |
