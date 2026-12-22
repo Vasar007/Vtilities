@@ -1,3 +1,0 @@
-# Vtilities
-
-@AGENTS.md
