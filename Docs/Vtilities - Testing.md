@@ -43,3 +43,16 @@ Keep tests for defaults and argument forwarding separate.
 
 The [workflow](../.github/workflows/CI.yml) lists the exact commands.
 For each new test, name the bug that makes it fail. Test the behavior with a small incorrect change in a disposable copy.
+
+## Advisory workflow reports
+
+The Quality job runs two extra tools. A finding in either report leaves the job status unchanged.
+Use the versions in [CI.yml](../.github/workflows/CI.yml) to repeat the reports from the repository root.
+
+- Run [`actionlint`](https://github.com/rhysd/actionlint) for workflow errors.
+  In a disposable copy, change `runs-on` to `run-on` and expect an error.
+- Run [`zizmor --offline .github`](https://docs.zizmor.sh/) for action pins and other safety issues.
+  In a fresh copy, replace the commit ID of `actions/checkout` with `main`.
+  The workflow still parses, but zizmor reports `unpinned-uses`.
+
+The offline audit reads the local files. Review each new commit ID before you trust it.
