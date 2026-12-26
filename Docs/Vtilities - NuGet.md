@@ -76,7 +76,7 @@ List the packages and groups in a JSON file in that repository, for example `.gi
 ```json
 {
   "packages": {
-    "Some.Core": {},
+    "Some.Core": { "external": ["Newtonsoft.Json"] },
     "Some.Extensions": { "dependencies": ["Some.Core"] },
     "Some.Analyzers": { "symbols": false, "project": "Sources/Some.Analyzers/Some.Analyzers.csproj" }
   },
@@ -88,7 +88,8 @@ List the packages and groups in a JSON file in that repository, for example `.gi
 
 | Key | Meaning |
 | --- | --- |
-| `dependencies` | The only dependencies of the package. Each of them must be in the same release with the same version. Omit the key for a package with other dependencies. |
+| `dependencies` | Packages of this file that the package depends on. Each of them must be in the same release with the same version. |
+| `external` | IDs of all other dependencies in the package manifest. |
 | `symbols` | `false` for a package without a `.snupkg` file. |
 | `project` | A value for your workflow. The tool copies it to the plan. |
 | `together` | `true` if the packages of the group must always share a release and a version. |
@@ -110,18 +111,22 @@ An unknown name, a missing version, a conflict or an entry without effect stops 
 python .tools/Sources/NuGet/release_plan.py --packages .github/nuget-packages.json --select="main=5.0.0" --output plan.json
 ```
 
+Name every dependency from the manifest. The inspection stops on any other one, because a project reference
+can take the version of the package that you pack instead of the version that you release.
+
 The tool reads the published versions from nuget.org and stops if one of the selected versions exists.
 It writes the plan and a table with the latest versions. In GitHub Actions the table also goes to the run summary.
 
 For a published GitHub release, use `--release main` instead of `--select`.
 The group takes the version of the tag. If NuGet already has the whole group from the same commit,
-the tool writes `published=true` to `GITHUB_OUTPUT`. The workflow can then end without an upload.
+with all symbol packages, the tool writes `published=true` to `GITHUB_OUTPUT`.
+The workflow can then end without an upload. If symbols are missing, finish the run that sent the packages.
 
 Build each package with the version from the plan. MinVer accepts it as `-p:MinVerVersionOverride=<version>`.
 Save the plan as an artifact. Pass `--plan plan.json` to the release tool for inspection and publication.
 The digest also covers the plan. The tool accepts a plan only from a published release or a manual run,
 and only for the commit in `GITHUB_SHA`.
-In a manual run, the workflow must check the branch and the builds of that commit.
+Use one concurrency group for all runs that publish. In a manual run, the workflow must check the branch and the builds of that commit.
 
 ## Build and inspect
 
@@ -162,7 +167,7 @@ python .tools/Sources/NuGet/release.py --package Acolyte.CSharp --package Acolyt
 Keep the branch and build gates in the caller for both release types.
 The tag and the tip of `master` must point to the same commit.
 Require a successful push build for that commit. Rebuild the tag before inspection.
-Serialize runs per tag. Recheck the tag before login.
+Serialize all runs that publish. Recheck the tag before login.
 Grant OIDC access only to the publish job in the protected `nuget` environment.
 
 Download the same artifact again. Restore the [journal](#restore-the-journal) before a retry.

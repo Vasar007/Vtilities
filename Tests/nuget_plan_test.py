@@ -19,7 +19,7 @@ SHA = "a" * 40
 CATALOG = {
     "packages": {
         "Lib.All": {"dependencies": ["Lib.One", "Lib.Two"]},
-        "Lib.One": {},
+        "Lib.One": {"external": ["Other.Lib"]},
         "Lib.Two": {},
         "Tool.One": {"symbols": False, "project": "Tools/One.csproj"},
         "Tool.Two": {"symbols": False},
@@ -44,6 +44,9 @@ class PlanTests(unittest.TestCase):
         ))
         self.feed = {}
         self.read = self.enterContext(patch.object(release_plan, "urlopen", side_effect=self.download))
+        # A broken check must never reach the real feed.
+        self.enterContext(patch.object(release, "urlopen", side_effect=AssertionError("network")))
+        self.enterContext(patch.object(release.subprocess, "run", side_effect=AssertionError("push")))
         self.write(CATALOG)
 
     def write(self, catalog):
@@ -54,10 +57,12 @@ class PlanTests(unittest.TestCase):
             raise HTTPError(url, 404, "Missing", {}, None)
         return io.BytesIO(self.feed[url])
 
-    def publish_fixture(self, name, *versions, commit=SHA):
+    def publish_fixture(self, name, *versions, commit=SHA, symbols=True):
         folder = f"https://api.nuget.org/v3-flatcontainer/{name.lower()}"
         self.feed[f"{folder}/index.json"] = json.dumps({"versions": versions}).encode()
         for version in versions:
+            if symbols:
+                self.feed[f"https://www.nuget.org/api/v2/symbolpackage/{name}/{version}"] = b"symbols"
             self.feed[f"{folder}/{version}/{name.lower()}.nuspec"] = (
                 f'<package xmlns="urn:example"><metadata><repository commit="{commit}"/></metadata></package>').encode()
 
@@ -131,6 +136,7 @@ class PlanTests(unittest.TestCase):
             {"packages": {"../A": {}}}, {"packages": {"A": {}, "a": {}}}, {"packages": {"All": {}}},
             {"packages": {"A": {"symbol": False}}}, {"packages": {"A": {"symbols": "false"}}},
             {"packages": {"A": {"dependencies": ["B"]}}}, {"packages": {"A": {"dependencies": [1]}}},
+            {"packages": {"A": {"external": ["b"]}, "B": {}}}, {"packages": {"A": {"external": "B"}}},
             {"packages": {"A": {"dependencies": ["B"]}, "B": {"dependencies": ["A"]}}},
             {"packages": package, "groups": {"a": {"packages": ["B"]}}},
             {"packages": package, "groups": {"g": {"packages": ["C"]}}},
@@ -142,7 +148,18 @@ class PlanTests(unittest.TestCase):
             with self.subTest(catalog=catalog), self.assertRaises(ValueError):
                 release_plan.read_catalog("packages.json")
 
+    def test_a_repeated_key_cannot_replace_a_rule(self):
+        Path("packages.json").write_text('{"packages": {"A": {"symbols": false}, "A": {}}}')
+        with self.assertRaisesRegex(ValueError, "Repeated key"):
+            release_plan.read_catalog("packages.json")
+
+    def test_the_plan_never_replaces_a_file(self):
+        with self.assertRaises(FileExistsError):
+            release_plan.main(["--packages", "packages.json", "--select", "tools=1.0.0", "--output", "packages.json"])
+        self.assertEqual(json.loads(Path("packages.json").read_text()), CATALOG)
+
     def plan(self, *options):
+        Path("plan.json").unlink(missing_ok=True)
         release_plan.main(["--packages", "packages.json", *options, "--output", "plan.json"])
 
     def test_the_plan_shows_the_latest_versions(self):
@@ -153,7 +170,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn("| Tool.Two | 1.2.0 | new package |", summary)
         self.assertEqual(Path("output").read_text(), "published=false\n")
         first, second = release_plan.read_plan("plan.json", SHA)
-        self.assertEqual(first, release_plan.Package("Tool.One", "1.2.0", False, (), "Tools/One.csproj"))
+        self.assertEqual(first, release_plan.Package("Tool.One", "1.2.0", False, (), (), "Tools/One.csproj"))
         self.assertEqual(second.id, "Tool.Two")
 
     def test_a_used_version_stops_a_manual_release(self):
@@ -188,19 +205,24 @@ class PlanTests(unittest.TestCase):
             self.publish_fixture(name, "5.0.0")
         with self.assertRaisesRegex(SystemExit, "already has Lib.One 5.0.0, Lib.Two 5.0.0"):
             self.plan("--release", "main")
-        self.publish_fixture(names[-1], "5.0.0", commit="b" * 40)
+        self.publish_fixture(names[-1], "5.0.0", commit="b" * 40, symbols=False)
         with self.assertRaisesRegex(SystemExit, "another commit"):
+            self.plan("--release", "main")
+        self.publish_fixture(names[-1], "5.0.0", symbols=False)
+        with self.assertRaisesRegex(SystemExit, "no symbols for Lib.All. Finish"):
             self.plan("--release", "main")
         self.publish_fixture(names[-1], "5.0.0")
         self.plan("--release", "main")
         self.assertEqual(Path("output").read_text(), "published=true\n")
 
-    def archives(self, *, dependency="5.0.0"):
+    def archives(self, *, dependency="5.0.0", extra=None):
         """Create the files of the current plan."""
         folder = Path("packages")
         folder.mkdir(exist_ok=True)
         for package in release_plan.read_plan("plan.json", SHA):
             links = "".join(f'<dependency id="{name}" version="{dependency}"/>' for name in package.dependencies)
+            links += '<dependency id="Other.Lib" version="13.0.1"/>' if package.id == "Lib.One" else ""
+            links += f'<dependency id="{extra}" version="{package.version}"/>' if extra and not package.symbols else ""
             for suffix in ("nupkg", "snupkg")[:1 + package.symbols]:
                 kind = '<packageTypes><packageType name="SymbolsPackage"/></packageTypes>' if suffix == "snupkg" else ""
                 with ZipFile(folder / f"{package.id}.{package.version}.{suffix}", "w") as archive:
@@ -248,6 +270,10 @@ class PlanTests(unittest.TestCase):
         self.archives(dependency="4.0.0")
         with self.assertRaisesRegex(SystemExit, "package dependencies"):
             self.inspect()
+        for name in ("Lib.One", "Unknown.Lib"):
+            self.archives(extra=name)
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "package dependencies.*Tool.One"):
+                self.inspect()
         self.archives()
         self.inspect()
         extra = Path("packages/Tool.One.1.0.1.snupkg")
@@ -268,6 +294,18 @@ class PlanTests(unittest.TestCase):
         Path("plan.json").write_text(json.dumps(data))
         with self.assertRaisesRegex(SystemExit, "plan changed"):
             release.main(["--plan", "plan.json", "--publish"])
+
+    def test_a_damaged_plan_stops_inspection(self):
+        self.plan("--select", "Tool.One=1.0.1")
+        self.archives()
+        plan = json.loads(Path("plan.json").read_text())
+        item, = plan["packages"]
+        for packages in ([], [item, item], [dict(item, id="../Tool.One")], [dict(item, version="../1.0.1")],
+                         [dict(item, version=None)], [dict(item, other=1)], [{}], None):
+            Path("plan.json").write_text(json.dumps(dict(plan, packages=packages)))
+            with self.subTest(packages=packages), self.assertRaises(SystemExit) as error:
+                self.inspect()
+            self.assertEqual(error.exception.code, 2)
 
     def test_a_plan_belongs_to_one_commit_and_one_event(self):
         self.plan("--select", "Tool.One=1.0.1")

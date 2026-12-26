@@ -14,10 +14,10 @@ from zipfile import BadZipFile, ZipFile
 
 if __package__:
     from .release_context import release_version
-    from .release_plan import PACKAGE_ID, Package, read_plan, upload_order
+    from .release_plan import PACKAGE_ID, Package, read_plan, symbol_url, upload_order
 else:
     from release_context import release_version
-    from release_plan import PACKAGE_ID, Package, read_plan, upload_order
+    from release_plan import PACKAGE_ID, Package, read_plan, symbol_url, upload_order
 
 
 INDEX_WAIT = 15 * 60
@@ -27,17 +27,21 @@ ABSENCE_READS = 3
 
 
 def dependencies_match(metadata, package):
-    dependencies = metadata.findall("{*}dependencies")
-    if len(dependencies) != 1:
+    """Require each planned dependency at the same version, and nothing that the plan does not name."""
+    roots = metadata.findall("{*}dependencies")
+    if not roots:
+        return not package.dependencies
+    if len(roots) != 1:
         return False
-    root = dependencies[0]
+    root, = roots
     groups = root.findall("{*}group")
     if groups and root.findall("{*}dependency"):
         return False
+    external = {name.lower() for name in package.external}
     expected = sorted((name, package.version) for name in package.dependencies)
     for group in groups or [root]:
-        links = group.findall("{*}dependency")
-        if sorted((item.get("id", ""), item.get("version", "")) for item in links) != expected:
+        links = [(item.get("id", ""), item.get("version", "")) for item in group.findall("{*}dependency")]
+        if sorted(link for link in links if link[0].lower() not in external) != expected:
             return False
     return True
 
@@ -65,7 +69,7 @@ def inspect_packages(commit, packages, folder=Path("packages")):
                 raise SystemExit(f"Package identity mismatch in {path}")
             if [repo.get("commit") for repo in metadata.findall("{*}repository")] != [commit]:
                 raise SystemExit(f"Wrong source commit in {path}")
-            if package.dependencies and not dependencies_match(metadata, package):
+            if package.external is not None and not dependencies_match(metadata, package):
                 raise SystemExit(f"Invalid package dependencies in {path}")
             symbols = metadata.find("{*}packageTypes/{*}packageType[@name='SymbolsPackage']") is not None
             if symbols != (path.suffix == ".snupkg"):
@@ -88,7 +92,7 @@ def contents(package):
 def published(package, path, timeout, state, protected):
     """Return True for a match, False for a 404 and None for an inconclusive read."""
     if path.suffix == ".snupkg":
-        url = f"https://www.nuget.org/api/v2/symbolpackage/{package.id}/{package.version.lower()}"
+        url = symbol_url(package)
     else:
         url = f"https://api.nuget.org/v3-flatcontainer/{package.id}/{package.version}/{path.name}".lower()
     try:
@@ -248,7 +252,10 @@ def listed_packages(args, commit):
     if len(set(name.lower() for name in names)) != len(names):
         raise ValueError("Expected distinct package IDs.")
     version = release_version(commit)
-    return [Package(name, version, dependencies=tuple(args.package if name == args.bundle else ())) for name in names]
+    # Only the bundle has a known set of dependencies.
+    libraries = [Package(name, version) for name in args.package]
+    bundle = [] if args.bundle is None else [Package(args.bundle, version, True, tuple(args.package), ())]
+    return libraries + bundle
 
 
 def planned_packages(path, commit):

@@ -27,6 +27,7 @@ class Package(NamedTuple):
     version: str
     symbols: bool = True
     dependencies: tuple = ()
+    external: tuple | None = None
     project: str | None = None
 
 
@@ -58,14 +59,21 @@ def _fields(name, value, types):
     return value
 
 
+def _unique_keys(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError(f"Repeated key in the package file: {', '.join(key for key, _ in pairs)}.")
+    return dict(pairs)
+
+
 def read_catalog(path):
-    data = json.loads(Path(path).read_bytes())
+    data = json.loads(Path(path).read_bytes(), object_pairs_hook=_unique_keys)
     _fields("Package file", data, {"packages": dict, "groups": dict})
     packages = {}
     for name, value in data.get("packages", {}).items():
-        value = _fields(name, value, {"symbols": bool, "dependencies": list, "project": str})
+        value = _fields(name, value, {"symbols": bool, "dependencies": list, "external": list, "project": str})
         packages[name] = Package(
-            name, "", value.get("symbols", True), tuple(value.get("dependencies", ())), value.get("project"))
+            name, "", value.get("symbols", True), tuple(value.get("dependencies", ())),
+            tuple(value.get("external", ())), value.get("project"))
     groups = {}
     for name, value in data.get("groups", {}).items():
         value = _fields(name, value, {"packages": list, "together": bool})
@@ -82,6 +90,10 @@ def read_catalog(path):
             raise ValueError(f"{name} lists an unknown package or the same package twice.")
         if name in groups and not members:
             raise ValueError(f"{name} has no packages.")
+    known = {name.lower() for name in packages}
+    for package in packages.values():
+        if not known.isdisjoint(name.lower() for name in package.external):
+            raise ValueError(f"{package.id}: list packages of this file under dependencies, not under external.")
     upload_order(list(packages.values()))
     return Catalog(packages, groups)
 
@@ -176,6 +188,10 @@ def feed_versions(name):
     return [] if body is None else json.loads(body)["versions"]
 
 
+def symbol_url(package):
+    return f"https://www.nuget.org/api/v2/symbolpackage/{package.id}/{package.version.lower()}"
+
+
 def published_commit(package):
     name, version = package.id.lower(), package.version.lower()
     body = _download(f"{FEED}/{name}/{version}/{name}.nuspec")
@@ -193,19 +209,34 @@ def compare_with_feed(packages, commit, allow_published):
             raise SystemExit(f"NuGet already has {names}.")
         if any(published_commit(package) != commit for package in packages):
             raise SystemExit(f"NuGet has {names} from another commit.")
+        missing = [package.id for package in packages if package.symbols and _download(symbol_url(package)) is None]
+        if missing:
+            raise SystemExit(f"NuGet has no symbols for {', '.join(missing)}. Finish the run that sent the packages.")
     return {name: found[-1] if found else "new package" for name, found in versions.items()}, bool(existing)
 
 
 def write_plan(path, commit, packages):
     data = {"commit": commit, "packages": [package._asdict() for package in packages]}
-    Path(path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    with Path(path).open("x", encoding="utf-8") as output:
+        print(json.dumps(data, indent=2), file=output)
 
 
 def read_plan(path, commit):
     data = json.loads(Path(path).read_bytes())
     if data["commit"] != commit:
         raise ValueError("The plan belongs to another commit.")
-    return [Package(**dict(item, dependencies=tuple(item["dependencies"]))) for item in data["packages"]]
+    packages = [
+        Package(**dict(item, dependencies=tuple(item["dependencies"]), external=tuple(item["external"])))
+        for item in data["packages"]
+    ]
+    # The values become file names and URLs.
+    if not packages or not all(PACKAGE_ID.fullmatch(package.id) for package in packages):
+        raise ValueError("The plan needs package IDs without paths.")
+    if len({package.id.lower() for package in packages}) != len(packages):
+        raise ValueError("The plan lists a package twice.")
+    for package in packages:
+        require_version(package.version)
+    return packages
 
 
 def main(argv=None):
