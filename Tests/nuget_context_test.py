@@ -98,7 +98,7 @@ class ReleaseContextTests(unittest.TestCase):
             "v1.0.0-", "v1.0.0-.a", "v1.0.0-a.", "v1.0.0-a..b", "v1.0.0-a_b", "v1.0.0-α",
             "v1.0.0-a/b", "v1.0.0-rc\n", "v1.2.3-rc.lock", "v2147483648.0.0", "v1.0.0-" + "x" * 59,
         ):
-            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "Expected v|Expected a v|leading zeroes"):
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "Expected MAJOR|Expected a v|leading zeroes"):
                 self.event(tag, prerelease="-" in tag)
                 release_version(self.commit)
 

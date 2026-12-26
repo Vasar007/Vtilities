@@ -191,7 +191,7 @@ class ReleaseTests(unittest.TestCase):
             for second in ([], [("Acolyte.Other", "3.0.0")], [("Acolyte.FSharp", "2.0.0")]):
                 with self.subTest(path=path, second=second):
                     self.archive(path, dependencies=[("Acolyte.CSharp", "3.0.0"), *second])
-                    with self.assertRaisesRegex(SystemExit, "bundle dependencies"):
+                    with self.assertRaisesRegex(SystemExit, "package dependencies"):
                         release.main(self.args)
                     self.archive(path)
 
@@ -214,7 +214,7 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.archive(path, groups=f'<group targetFramework="net10.0">{csharp}</group>'
                                           f'<group targetFramework="net11.0">{fsharp}</group>')
-                with self.assertRaisesRegex(SystemExit, "bundle dependencies"):
+                with self.assertRaisesRegex(SystemExit, "package dependencies"):
                     release.main(self.args)
                 self.archive(path, groups=f'<group targetFramework="net10.0">{csharp}{fsharp}</group>'
                                           f'<group targetFramework="net11.0">{csharp}{fsharp}</group>')
@@ -346,7 +346,7 @@ class ReleaseTests(unittest.TestCase):
             for version in ("3.1.0", "3.1.0-Preview.7", "3.1.0-preview.7+other"):
                 with self.subTest(path=path, version=version):
                     self.archive(path, dependencies=[("Acolyte.CSharp", self.version), ("Acolyte.FSharp", version)])
-                    with self.assertRaisesRegex(SystemExit, "bundle dependencies"):
+                    with self.assertRaisesRegex(SystemExit, "package dependencies"):
                         release.main(self.args)
                     self.archive(path)
 

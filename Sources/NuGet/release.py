@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import time
 from urllib.error import HTTPError
@@ -15,8 +14,10 @@ from zipfile import BadZipFile, ZipFile
 
 if __package__:
     from .release_context import release_version
+    from .release_plan import PACKAGE_ID, Package, read_plan, upload_order
 else:
     from release_context import release_version
+    from release_plan import PACKAGE_ID, Package, read_plan, upload_order
 
 
 INDEX_WAIT = 15 * 60
@@ -25,7 +26,7 @@ POLL_INTERVAL = 15
 ABSENCE_READS = 3
 
 
-def bundle_matches(metadata, packages, version):
+def dependencies_match(metadata, package):
     dependencies = metadata.findall("{*}dependencies")
     if len(dependencies) != 1:
         return False
@@ -33,7 +34,7 @@ def bundle_matches(metadata, packages, version):
     groups = root.findall("{*}group")
     if groups and root.findall("{*}dependency"):
         return False
-    expected = sorted((name, version) for name in packages)
+    expected = sorted((name, package.version) for name in package.dependencies)
     for group in groups or [root]:
         links = group.findall("{*}dependency")
         if sorted((item.get("id", ""), item.get("version", "")) for item in links) != expected:
@@ -41,37 +42,38 @@ def bundle_matches(metadata, packages, version):
     return True
 
 
-def inspect_packages(version, commit, packages, bundle, folder=Path("packages")):
-    names = [*packages, bundle] if bundle else packages
-    paths = [
-        (name, folder / f"{name}.{version}.{suffix}")
-        for suffix in ("nupkg", "snupkg") for name in names
+def inspect_packages(commit, packages, folder=Path("packages")):
+    """Return each package with its file, and a digest of the plan and the files."""
+    files = [
+        (package, folder / f"{package.id}.{package.version}.{suffix}")
+        for suffix in ("nupkg", "snupkg") for package in packages
+        if suffix == "nupkg" or package.symbols
     ]
-    if {p.name for p in folder.iterdir()} != {path.name for _, path in paths}:
-        raise SystemExit("Expected one package and one symbol package for each library.")
+    if {p.name for p in folder.iterdir()} != {path.name for _, path in files}:
+        raise SystemExit("Expected one package for each ID, and one symbol package unless the plan excludes it.")
 
-    # The same ordered files can represent a different dependency graph.
-    digest = hashlib.sha256(json.dumps([packages, bundle]).encode())
-    for name, path in paths:
+    # The same ordered files can represent a different plan.
+    digest = hashlib.sha256(json.dumps([commit, packages]).encode())
+    for package, path in files:
         with ZipFile(path) as archive:
             manifests = [item for item in archive.namelist() if item.lower().endswith(".nuspec")]
-            if manifests != [f"{name}.nuspec"]:
+            if manifests != [f"{package.id}.nuspec"]:
                 raise SystemExit(f"Unexpected manifest in {path}")
             metadata, = ET.fromstring(archive.read(manifests[0])).findall("{*}metadata")
-            if ([item.text for item in metadata.findall("{*}id")] != [name] or
-                    [item.text for item in metadata.findall("{*}version")] != [version]):
+            if ([item.text for item in metadata.findall("{*}id")] != [package.id] or
+                    [item.text for item in metadata.findall("{*}version")] != [package.version]):
                 raise SystemExit(f"Package identity mismatch in {path}")
             if [repo.get("commit") for repo in metadata.findall("{*}repository")] != [commit]:
                 raise SystemExit(f"Wrong source commit in {path}")
-            if name == bundle and not bundle_matches(metadata, packages, version):
-                raise SystemExit(f"Invalid bundle dependencies in {path}")
+            if package.dependencies and not dependencies_match(metadata, package):
+                raise SystemExit(f"Invalid package dependencies in {path}")
             symbols = metadata.find("{*}packageTypes/{*}packageType[@name='SymbolsPackage']") is not None
             if symbols != (path.suffix == ".snupkg"):
                 raise SystemExit(f"Wrong package type in {path}")
         checksum = hashlib.sha256(path.read_bytes()).hexdigest()
         print(f"{checksum}  {path}")
         digest.update(checksum.encode())
-    return paths, digest.hexdigest()
+    return files, digest.hexdigest()
 
 
 def contents(package):
@@ -83,12 +85,12 @@ def contents(package):
         )
 
 
-def published(path, version, name, timeout, state, protected):
+def published(package, path, timeout, state, protected):
     """Return True for a match, False for a 404 and None for an inconclusive read."""
     if path.suffix == ".snupkg":
-        url = f"https://www.nuget.org/api/v2/symbolpackage/{name}/{version.lower()}"
+        url = f"https://www.nuget.org/api/v2/symbolpackage/{package.id}/{package.version.lower()}"
     else:
-        url = f"https://api.nuget.org/v3-flatcontainer/{name}/{version}/{path.name}".lower()
+        url = f"https://api.nuget.org/v3-flatcontainer/{package.id}/{package.version}/{path.name}".lower()
     try:
         response = urlopen(url, timeout=timeout)
     except HTTPError as error:
@@ -114,18 +116,18 @@ def published(path, version, name, timeout, state, protected):
     return True
 
 
-def reconcile(paths, version, state, protected):
+def reconcile(files, state, protected):
     """Only unattempted files can become candidates for upload."""
     deadline = time.monotonic() + INDEX_WAIT
-    pending = dict.fromkeys(paths, 0)
+    pending = dict.fromkeys(files, 0)
     missing = set()
     while pending:
-        for name, path in list(pending):
+        for package, path in list(pending):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SystemExit(f"NuGet did not index or return {path.name}. Keep the artifact and journal.")
-            item = (name, path)
-            found = published(path, version, name, min(30, remaining), state, protected)
+            item = (package, path)
+            found = published(package, path, min(30, remaining), state, protected)
             if found:
                 print(f"Verified {path.name}")
                 del pending[item]
@@ -163,7 +165,7 @@ def require_skipped_publish(report, run, attempt):
     raise SystemExit(f"No proof of a skipped publish job or upload step in attempt {attempt}.")
 
 
-def journal(paths, digest, skipped_jobs):
+def journal(files, digest, skipped_jobs):
     run = os.environ["GITHUB_RUN_ID"]
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
     if not run.isdecimal() or attempt < 1:
@@ -186,7 +188,7 @@ def journal(paths, digest, skipped_jobs):
         if header != dict(identity, attempt=prior):
             raise SystemExit("Publication journal does not match this run and artifact.")
         protected.update(json.loads(line)["file"] for line in lines[1:])
-        if not protected.issubset({path.name for _, path in paths}):
+        if not protected.issubset({path.name for _, path in files}):
             raise SystemExit("Unexpected file in publication journal.")
     state = Path(f"nuget-publish-{attempt}.jsonl")
     with state.open("x", encoding="utf-8") as output:
@@ -202,27 +204,24 @@ def record(state, path, status):
     print(f"{status}: {path.name}", flush=True)
 
 
-def publish(paths, version, bundle, digest, skipped_jobs):
+def publish(files, digest, skipped_jobs):
     stop_writes = time.monotonic() + WRITE_WINDOW
-    state, protected = journal(paths, digest, skipped_jobs)
+    state, protected = journal(files, digest, skipped_jobs)
     key = os.environ.get("NUGET_API_KEY")
     if not key:
         raise SystemExit("Set NUGET_API_KEY for publication.")
-    missing = reconcile(paths, version, state, protected)
+    missing = reconcile(files, state, protected)
 
-    libraries = [item for item in paths if item[1].suffix == ".nupkg"]
-    groups = (
-        [item for item in libraries if item[0] != bundle],
-        [item for item in libraries if item[0] == bundle],
-        [item for item in paths if item[1].suffix == ".snupkg"],
-    )
+    libraries = {package: path for package, path in files if path.suffix == ".nupkg"}
+    groups = [[(package, libraries[package]) for package in stage] for stage in upload_order(libraries)]
+    groups.append([item for item in files if item[1].suffix == ".snupkg"])
     for group in groups:
         accepted = []
-        for name, path in group:
+        for package, path in group:
             if path not in missing:
                 continue
             # Another job may have finished while dependencies were indexing.
-            if not reconcile([(name, path)], version, state, protected):
+            if not reconcile([(package, path)], state, protected):
                 continue
             if time.monotonic() >= stop_writes:
                 raise SystemExit("Upload window ended. Resume with a fresh key and the journal.")
@@ -238,13 +237,35 @@ def publish(paths, version, bundle, digest, skipped_jobs):
                 raise SystemExit(f"Push failed for {path.name}. Reconcile before any retry.")
             record(state, path, "accepted")
             protected.add(path.name)
-            accepted.append((name, path))
-        reconcile(accepted, version, state, protected)
+            accepted.append((package, path))
+        reconcile(accepted, state, protected)
+
+
+def listed_packages(args, commit):
+    names = args.package + ([] if args.bundle is None else [args.bundle])
+    if not all(PACKAGE_ID.fullmatch(name) for name in names):
+        raise ValueError("Expected package IDs without paths.")
+    if len(set(name.lower() for name in names)) != len(names):
+        raise ValueError("Expected distinct package IDs.")
+    version = release_version(commit)
+    return [Package(name, version, dependencies=tuple(args.package if name == args.bundle else ())) for name in names]
+
+
+def planned_packages(path, commit):
+    packages = read_plan(path, commit)
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        return packages
+    version = release_version(commit)
+    if any(package.version != version for package in packages):
+        raise ValueError("The plan and the GitHub release have different versions.")
+    return packages
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--package", required=True, action="append", help="Library ID, in upload order")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--plan", type=Path, help="Plan from release_plan.py for a release or a manual run")
+    source.add_argument("--package", action="append", help="Library ID, in upload order")
     parser.add_argument("--bundle", help="Package that depends on all and only the listed libraries")
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--skipped-jobs", type=Path, action="append", default=[],
@@ -252,22 +273,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.skipped_jobs and not args.publish:
         parser.error("--skipped-jobs requires --publish.")
-    names = args.package + ([] if args.bundle is None else [args.bundle])
-    if any(not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name) for name in names):
-        parser.error("Expected package IDs without paths.")
-    if len(set(name.lower() for name in names)) != len(names):
-        parser.error("Expected distinct package IDs.")
+    if args.plan and args.bundle is not None:
+        parser.error("--bundle requires --package.")
     commit = os.environ["GITHUB_SHA"]
     try:
-        version = release_version(commit)
-    except ValueError as error:
+        packages = planned_packages(args.plan, commit) if args.plan else listed_packages(args, commit)
+    except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
-    print(f"Release {version} from {commit}")
-    paths, digest = inspect_packages(version, commit, args.package, args.bundle)
+    for package in packages:
+        print(f"Release {package.id} {package.version} from {commit}")
+    files, digest = inspect_packages(commit, packages)
     if args.publish:
         if digest != os.environ["PACKAGE_DIGEST"]:
-            raise SystemExit("Package files or release profile changed after inspection.")
-        publish(paths, version, args.bundle, digest, args.skipped_jobs)
+            raise SystemExit("Package files or release plan changed after inspection.")
+        publish(files, digest, args.skipped_jobs)
     elif "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print(f"digest={digest}", file=output)

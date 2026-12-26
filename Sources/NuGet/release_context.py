@@ -9,7 +9,18 @@ import subprocess
 
 CORE = r"(?:0|[1-9][0-9]*)"
 LABEL = r"[0-9A-Za-z-]+"
-TAG = re.compile(rf"v({CORE}\.{CORE}\.{CORE})(?:-({LABEL}(?:\.{LABEL})*))?")
+VERSION = re.compile(rf"({CORE}\.{CORE}\.{CORE})(?:-({LABEL}(?:\.{LABEL})*))?")
+
+
+def require_version(version):
+    """Return a version that the build, the tag and NuGet spell in the same way."""
+    match = VERSION.fullmatch(version)
+    if not match or len(version) > 64 or version.endswith(".lock") or any(int(part) > 2**31 - 1 for part in match[1].split(".")):
+        raise ValueError(
+            f"Expected MAJOR.MINOR.PATCH with an optional prerelease and no build metadata, but got {version!r}.")
+    if any(part.isdigit() and part.startswith("0") and len(part) > 1 for part in (match[2] or "").split(".")):
+        raise ValueError("Numeric prerelease identifiers cannot have leading zeroes.")
+    return version
 
 
 def _identity(tag):
@@ -74,17 +85,12 @@ def release_version(commit: str) -> str:
         raise ValueError("Cannot read the GitHub release event.") from error
     if event.get("action") != "published" or release.get("draft") is not False:
         raise ValueError("Expected a published release.")
-    if not isinstance(tag, str) or not tag.startswith("v") or len(tag[1:]) > 64:
-        raise ValueError("Expected a v tag with a NuGet version of at most 64 characters.")
-    match = TAG.fullmatch(tag)
-    if not match or tag.endswith(".lock") or any(int(part) > 2**31 - 1 for part in match[1].split(".")):
-        raise ValueError("Expected vMAJOR.MINOR.PATCH with an optional prerelease and no build metadata.")
-    suffix = match[2]
-    if suffix and any(part.isdigit() and part.startswith("0") and len(part) > 1 for part in suffix.split(".")):
-        raise ValueError("Numeric prerelease identifiers cannot have leading zeroes.")
-    if release.get("prerelease") is not bool(suffix):
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        raise ValueError("Expected a v tag with a NuGet version.")
+    version = require_version(tag[1:])
+    if release.get("prerelease") is not ("-" in version):
         raise ValueError("GitHub prerelease flag disagrees with the release tag.")
     if os.environ.get("GITHUB_REF_NAME") != tag or os.environ.get("GITHUB_REF") != f"refs/tags/{tag}":
         raise ValueError("The GitHub ref must match the release tag.")
     _require_unique_tag(tag, commit)
-    return tag[1:]
+    return version
