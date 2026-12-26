@@ -49,27 +49,41 @@ def _git(*args):
         raise ValueError("Cannot read the release checkout and its tags.") from error
 
 
-def _require_unique_tag(tag, commit):
+def _tags(commit):
+    """Map each tag to the commit behind it."""
     if _git("rev-parse", "--is-shallow-repository", "HEAD")[:2] != ["false", commit]:
         raise ValueError("Use a full checkout at the release commit.")
-    found = False
-    for line in _git("show-ref", "--tags", "--dereference"):
-        if not line:
-            continue
-        sha, ref = line.split(" ", 1)
-        # Git lists an annotated tag twice, with ^{} on the peeled target.
-        other = ref.removeprefix("refs/tags/").removesuffix("^{}")
+    # Git lists an annotated tag twice. The second line, with ^{}, holds the commit.
+    lines = [line.split(" ", 1) for line in _git("show-ref", "--tags", "--dereference") if line]
+    return {ref.removeprefix("refs/tags/").removesuffix("^{}"): sha for sha, ref in lines}
+
+
+def _require_only_version(tag, commit, tags):
+    for other, sha in tags.items():
         if other == tag:
-            if sha == commit:
-                found = True
             continue
         identity = _identity(other)
         if identity == tag[1:].lower():
             raise ValueError("Another tag has the same NuGet identity.")
         if sha == commit and other.startswith(("v", "V")) and identity is not None:
             raise ValueError("Multiple version tags point at the release commit.")
-    if not found:
+
+
+def _require_unique_tag(tag, commit):
+    tags = _tags(commit)
+    _require_only_version(tag, commit, tags)
+    if tags.get(tag) != commit:
         raise ValueError("The exact release tag must point at the release commit.")
+
+
+def require_available_tag(tag, commit):
+    """Make sure that a tag for this commit can follow the publication."""
+    # A repository without tags makes show-ref fail.
+    tags = _tags(commit) if _git("tag", "--list") != [""] else {}
+    if tags.get(tag, commit) != commit:
+        raise ValueError(f"The tag {tag} points at another commit.")
+    if VERSION.fullmatch(tag.removeprefix("v")):
+        _require_only_version(tag, commit, tags)
 
 
 def release_version(commit: str) -> str:

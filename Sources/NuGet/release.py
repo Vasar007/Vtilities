@@ -14,10 +14,10 @@ from zipfile import BadZipFile, ZipFile
 
 if __package__:
     from .release_context import release_version
-    from .release_plan import PACKAGE_ID, Package, read_plan, symbol_url, upload_order
+    from .release_plan import PACKAGE_ID, Package, read_plan, require_available_tags, symbol_url, upload_order
 else:
     from release_context import release_version
-    from release_plan import PACKAGE_ID, Package, read_plan, symbol_url, upload_order
+    from release_plan import PACKAGE_ID, Package, read_plan, require_available_tags, symbol_url, upload_order
 
 
 INDEX_WAIT = 15 * 60
@@ -261,6 +261,8 @@ def listed_packages(args, commit):
 def planned_packages(path, commit):
     packages = read_plan(path, commit)
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        # A tag can appear after the plan, while the run waits for approval.
+        require_available_tags(packages, commit)
         return packages
     version = release_version(commit)
     if any(package.version != version for package in packages):

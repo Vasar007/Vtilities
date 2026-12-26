@@ -76,9 +76,13 @@ List the packages and groups in a JSON file in that repository, for example `.gi
 ```json
 {
   "packages": {
-    "Some.Core": { "external": ["Newtonsoft.Json"] },
-    "Some.Extensions": { "dependencies": ["Some.Core"] },
-    "Some.Analyzers": { "symbols": false, "project": "Sources/Some.Analyzers/Some.Analyzers.csproj" }
+    "Some.Core": { "tag": "v", "external": ["Newtonsoft.Json"] },
+    "Some.Extensions": { "tag": "v", "dependencies": ["Some.Core"] },
+    "Some.Analyzers": {
+      "tag": "Some.Analyzers-v",
+      "symbols": false,
+      "project": "Sources/Some.Analyzers/Some.Analyzers.csproj"
+    }
   },
   "groups": {
     "main": { "packages": ["Some.Core", "Some.Extensions"], "together": true }
@@ -90,6 +94,7 @@ List the packages and groups in a JSON file in that repository, for example `.gi
 | --- | --- |
 | `dependencies` | Packages of this file that the package depends on. Each of them must be in the same release with the same version. |
 | `external` | IDs of all other dependencies in the package manifest. |
+| `tag` | Prefix of the Git tag for the package version, the same as `MinVerTagPrefix`. The plan holds the full tag. |
 | `symbols` | `false` for a package without a `.snupkg` file. |
 | `project` | A value for your workflow. The tool copies it to the plan. |
 | `together` | `true` if the packages of the group must always share a release and a version. |
@@ -115,6 +120,10 @@ Name every dependency from the manifest. The inspection stops on any other one, 
 can take the version of the package that you pack instead of the version that you release.
 
 The tool reads the published versions from nuget.org and stops if one of the selected versions exists.
+In a manual run, it also stops if a planned tag points at another commit.
+A `v` tag must be the only version tag of the commit. The release tool repeats this check before publication.
+The workflow creates the tags after publication.
+
 It writes the plan and a table with the latest versions. In GitHub Actions the table also goes to the run summary.
 
 For a published GitHub release, use `--release main` instead of `--select`.

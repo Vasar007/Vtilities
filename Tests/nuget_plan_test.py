@@ -12,7 +12,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from zipfile import ZipFile
 
-from Sources.NuGet import release, release_plan
+from Sources.NuGet import release, release_context, release_plan
 
 
 SHA = "a" * 40
@@ -20,8 +20,8 @@ CATALOG = {
     "packages": {
         "Lib.All": {"dependencies": ["Lib.One", "Lib.Two"]},
         "Lib.One": {"external": ["Other.Lib"]},
-        "Lib.Two": {},
-        "Tool.One": {"symbols": False, "project": "Tools/One.csproj"},
+        "Lib.Two": {"tag": "v"},
+        "Tool.One": {"symbols": False, "project": "Tools/One.csproj", "tag": "Tool.One-v"},
         "Tool.Two": {"symbols": False},
         "Extra": {"symbols": False},
     },
@@ -44,10 +44,19 @@ class PlanTests(unittest.TestCase):
         ))
         self.feed = {}
         self.read = self.enterContext(patch.object(release_plan, "urlopen", side_effect=self.download))
+        self.tags = {}
+        self.enterContext(patch.object(release_context, "_git", side_effect=self.git))
         # A broken check must never reach the real feed.
         self.enterContext(patch.object(release, "urlopen", side_effect=AssertionError("network")))
         self.enterContext(patch.object(release.subprocess, "run", side_effect=AssertionError("push")))
         self.write(CATALOG)
+
+    def git(self, *args):
+        if args[0] == "rev-parse":
+            return ["false", SHA, ""]
+        if args[0] == "tag":
+            return [*self.tags, ""]
+        return [*(f"{sha} refs/tags/{tag}" for tag, sha in self.tags.items()), ""]
 
     def write(self, catalog):
         Path("packages.json").write_text(json.dumps(catalog))
@@ -142,6 +151,7 @@ class PlanTests(unittest.TestCase):
             {"packages": package, "groups": {"g": {"packages": ["C"]}}},
             {"packages": package, "groups": {"g": {"packages": ["A", "A"]}}},
             {"packages": package, "groups": {"g": {}}},
+            {"packages": {"A": {"tag": "refs/v"}}}, {"packages": {"A": {"tag": ""}}},
         ]
         for catalog in cases:
             self.write(catalog)
@@ -170,7 +180,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn("| Tool.Two | 1.2.0 | new package |", summary)
         self.assertEqual(Path("output").read_text(), "published=false\n")
         first, second = release_plan.read_plan("plan.json", SHA)
-        self.assertEqual(first, release_plan.Package("Tool.One", "1.2.0", False, (), (), "Tools/One.csproj"))
+        self.assertEqual(first, release_plan.Package("Tool.One", "1.2.0", False, (), (), "Tools/One.csproj", "Tool.One-v1.2.0"))
         self.assertEqual(second.id, "Tool.Two")
 
     def test_a_used_version_stops_a_manual_release(self):
@@ -183,6 +193,35 @@ class PlanTests(unittest.TestCase):
         self.read.side_effect = HTTPError("url", 503, "Busy", {}, None)
         with self.assertRaisesRegex(SystemExit, "Cannot read"):
             self.plan("--select", "tools=1.0.0")
+
+    def test_a_tag_conflict_stops_a_manual_release_before_publication(self):
+        other = "b" * 40
+        cases = [
+            ("Tool.One=1.0.0", {"Tool.One-v1.0.0": other}, "Tool.One-v1.0.0 points at another commit"),
+            ("main=5.0.0", {"v5.0.0": other}, "v5.0.0 points at another commit"),
+            ("main=5.0.0", {"v4.0.0": SHA}, "Multiple version tags"),
+            ("main=5.0.0", {"5.0": other}, "same NuGet identity"),
+        ]
+        for text, tags, message in cases:
+            self.tags = {}
+            self.plan("--select", text)
+            self.archives()
+            self.inspect()
+            self.tags = tags
+            for run in (lambda text=text: self.plan("--select", text),
+                        lambda: release.main(["--plan", "plan.json", "--publish"])):
+                self.stderr.truncate(0)
+                with self.subTest(text=text, tags=tags), self.assertRaises(SystemExit):
+                    run()
+                self.assertIn(message, self.stderr.getvalue())
+                if run.__defaults__:
+                    self.tags = {}
+                    self.plan("--select", text)
+                    self.tags = tags
+            for path in Path("packages").iterdir():
+                path.unlink()
+        self.tags = {"v4.0.0": other, "Tool.One-v1.0.0": SHA, "Tool.One-v0.9.0": SHA}
+        self.plan("--select", "main=5.0.0 Tool.One=1.0.0")
 
     def release_event(self, tag="v5.0.0"):
         os.environ.update(GITHUB_EVENT_NAME="release", GITHUB_EVENT_PATH="event.json",

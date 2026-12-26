@@ -12,9 +12,9 @@ from urllib.request import urlopen
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from .release_context import release_version, require_version
+    from .release_context import release_version, require_available_tag, require_version
 else:
-    from release_context import release_version, require_version
+    from release_context import release_version, require_available_tag, require_version
 
 
 FEED = "https://api.nuget.org/v3-flatcontainer"
@@ -29,6 +29,7 @@ class Package(NamedTuple):
     dependencies: tuple = ()
     external: tuple | None = None
     project: str | None = None
+    tag: str | None = None
 
 
 class Group(NamedTuple):
@@ -61,7 +62,7 @@ def _fields(name, value, types):
 
 def _unique_keys(pairs):
     if len(dict(pairs)) != len(pairs):
-        raise ValueError(f"Repeated key in the package file: {', '.join(key for key, _ in pairs)}.")
+        raise ValueError(f"Repeated key in a package file or plan: {', '.join(key for key, _ in pairs)}.")
     return dict(pairs)
 
 
@@ -70,10 +71,10 @@ def read_catalog(path):
     _fields("Package file", data, {"packages": dict, "groups": dict})
     packages = {}
     for name, value in data.get("packages", {}).items():
-        value = _fields(name, value, {"symbols": bool, "dependencies": list, "external": list, "project": str})
+        value = _fields(name, value, {"symbols": bool, "dependencies": list, "external": list, "project": str, "tag": str})
         packages[name] = Package(
             name, "", value.get("symbols", True), tuple(value.get("dependencies", ())),
-            tuple(value.get("external", ())), value.get("project"))
+            tuple(value.get("external", ())), value.get("project"), value.get("tag"))
     groups = {}
     for name, value in data.get("groups", {}).items():
         value = _fields(name, value, {"packages": list, "together": bool})
@@ -90,6 +91,8 @@ def read_catalog(path):
             raise ValueError(f"{name} lists an unknown package or the same package twice.")
         if name in groups and not members:
             raise ValueError(f"{name} has no packages.")
+    if not all(PACKAGE_ID.fullmatch(package.tag) for package in packages.values() if package.tag is not None):
+        raise ValueError("Expected a tag prefix such as v or Some.Package-v.")
     known = {name.lower() for name in packages}
     for package in packages.values():
         if not known.isdisjoint(name.lower() for name in package.external):
@@ -167,7 +170,15 @@ def select(catalog, text):
         for dependency in package.dependencies:
             if versions.get(dependency) != package.version:
                 raise ValueError(f"{package.id} needs {dependency} with the same version in this release.")
-    return [package for stage in upload_order(result) for package in stage]
+    return [
+        package if package.tag is None else package._replace(tag=package.tag + package.version)
+        for stage in upload_order(result) for package in stage
+    ]
+
+
+def require_available_tags(packages, commit):
+    for tag in sorted({package.tag for package in packages if package.tag is not None}):
+        require_available_tag(tag, commit)
 
 
 def _download(url):
@@ -222,7 +233,7 @@ def write_plan(path, commit, packages):
 
 
 def read_plan(path, commit):
-    data = json.loads(Path(path).read_bytes())
+    data = json.loads(Path(path).read_bytes(), object_pairs_hook=_unique_keys)
     if data["commit"] != commit:
         raise ValueError("The plan belongs to another commit.")
     packages = [
@@ -252,6 +263,8 @@ def main(argv=None):
         catalog = read_catalog(args.packages)
         text = args.select if args.release is None else f"{args.release}={release_version(commit)}"
         packages = select(catalog, text)
+        if args.release is None:
+            require_available_tags(packages, commit)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     # A release page can follow a manual publication of the same commit.
