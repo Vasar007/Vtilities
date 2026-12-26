@@ -9,7 +9,18 @@ import subprocess
 
 CORE = r"(?:0|[1-9][0-9]*)"
 LABEL = r"[0-9A-Za-z-]+"
-TAG = re.compile(rf"v({CORE}\.{CORE}\.{CORE})(?:-({LABEL}(?:\.{LABEL})*))?")
+VERSION = re.compile(rf"({CORE}\.{CORE}\.{CORE})(?:-({LABEL}(?:\.{LABEL})*))?")
+
+
+def require_version(version):
+    """Return a version that the build, the tag and NuGet spell in the same way."""
+    match = VERSION.fullmatch(version)
+    if not match or len(version) > 64 or version.endswith(".lock") or any(int(part) > 2**31 - 1 for part in match[1].split(".")):
+        raise ValueError(
+            f"Expected MAJOR.MINOR.PATCH with an optional prerelease and no build metadata, but got {version!r}.")
+    if any(part.isdigit() and part.startswith("0") and len(part) > 1 for part in (match[2] or "").split(".")):
+        raise ValueError("Numeric prerelease identifiers cannot have leading zeroes.")
+    return version
 
 
 def _identity(tag):
@@ -38,27 +49,42 @@ def _git(*args):
         raise ValueError("Cannot read the release checkout and its tags.") from error
 
 
-def _require_unique_tag(tag, commit):
+def _tags(commit):
+    """Map each tag to the commit behind it."""
     if _git("rev-parse", "--is-shallow-repository", "HEAD")[:2] != ["false", commit]:
         raise ValueError("Use a full checkout at the release commit.")
-    found = False
-    for line in _git("show-ref", "--tags", "--dereference"):
-        if not line:
-            continue
-        sha, ref = line.split(" ", 1)
-        # Git lists an annotated tag twice, with ^{} on the peeled target.
-        other = ref.removeprefix("refs/tags/").removesuffix("^{}")
+    # Git lists an annotated tag twice. The second line, with ^{}, holds the commit.
+    # Without any tag, show-ref fails.
+    output = _git("show-ref", "--tags", "--dereference") if any(_git("tag", "--list")) else []
+    lines = [line.split(" ", 1) for line in output if line]
+    return {ref.removeprefix("refs/tags/").removesuffix("^{}"): sha for sha, ref in lines}
+
+
+def _require_only_version(tag, commit, tags):
+    for other, sha in tags.items():
         if other == tag:
-            if sha == commit:
-                found = True
             continue
         identity = _identity(other)
         if identity == tag[1:].lower():
             raise ValueError("Another tag has the same NuGet identity.")
         if sha == commit and other.startswith(("v", "V")) and identity is not None:
             raise ValueError("Multiple version tags point at the release commit.")
-    if not found:
+
+
+def _require_unique_tag(tag, commit):
+    tags = _tags(commit)
+    _require_only_version(tag, commit, tags)
+    if tags.get(tag) != commit:
         raise ValueError("The exact release tag must point at the release commit.")
+
+
+def require_available_tag(tag, commit):
+    """Make sure that a tag for this commit can follow the publication."""
+    tags = _tags(commit)
+    if tags.get(tag, commit) != commit:
+        raise ValueError(f"The tag {tag} points at another commit.")
+    if VERSION.fullmatch(tag.removeprefix("v")):
+        _require_only_version(tag, commit, tags)
 
 
 def release_version(commit: str) -> str:
@@ -74,17 +100,12 @@ def release_version(commit: str) -> str:
         raise ValueError("Cannot read the GitHub release event.") from error
     if event.get("action") != "published" or release.get("draft") is not False:
         raise ValueError("Expected a published release.")
-    if not isinstance(tag, str) or not tag.startswith("v") or len(tag[1:]) > 64:
-        raise ValueError("Expected a v tag with a NuGet version of at most 64 characters.")
-    match = TAG.fullmatch(tag)
-    if not match or tag.endswith(".lock") or any(int(part) > 2**31 - 1 for part in match[1].split(".")):
-        raise ValueError("Expected vMAJOR.MINOR.PATCH with an optional prerelease and no build metadata.")
-    suffix = match[2]
-    if suffix and any(part.isdigit() and part.startswith("0") and len(part) > 1 for part in suffix.split(".")):
-        raise ValueError("Numeric prerelease identifiers cannot have leading zeroes.")
-    if release.get("prerelease") is not bool(suffix):
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        raise ValueError("Expected a v tag with a NuGet version.")
+    version = require_version(tag[1:])
+    if release.get("prerelease") is not ("-" in version):
         raise ValueError("GitHub prerelease flag disagrees with the release tag.")
     if os.environ.get("GITHUB_REF_NAME") != tag or os.environ.get("GITHUB_REF") != f"refs/tags/{tag}":
         raise ValueError("The GitHub ref must match the release tag.")
     _require_unique_tag(tag, commit)
-    return tag[1:]
+    return version

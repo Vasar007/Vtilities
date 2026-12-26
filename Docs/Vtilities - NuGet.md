@@ -2,6 +2,7 @@
 
 - [Pin the tools](#pin-the-tools) to the same commit in every job.
 - [Select a release](#select-a-release) from a stable or prerelease tag.
+- [Release selected packages](#release-selected-packages) with a version for each.
 - [Build and inspect](#build-and-inspect) the exact archives before login.
 - [Publish and recover](#publish-and-recover) with the original artifact and an upload journal.
 
@@ -67,6 +68,75 @@ both manifests and bundle dependencies. For example, `RC.1` stays uppercase in t
 [Package downloads](https://learn.microsoft.com/nuget/api/package-base-address-resource) use lowercase versions.
 The tool rejects `+metadata` and other tags that alias the same version.
 
+## Release selected packages
+
+Use a plan if a repository has several packages with versions of their own.
+List the packages and groups in a JSON file in that repository, for example `.github/nuget-packages.json`.
+
+```json
+{
+  "packages": {
+    "Some.Core": { "tag": "v", "external": ["Newtonsoft.Json"] },
+    "Some.Extensions": { "tag": "v", "dependencies": ["Some.Core"] },
+    "Some.Analyzers": {
+      "tag": "Some.Analyzers-v",
+      "symbols": false,
+      "project": "Sources/Some.Analyzers/Some.Analyzers.csproj"
+    }
+  },
+  "groups": {
+    "main": { "packages": ["Some.Core", "Some.Extensions"], "together": true }
+  }
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `dependencies` | Packages of this file that the package depends on. Each of them must be in the same release with the same version. |
+| `external` | IDs of all other dependencies in the package manifest. |
+| `tag` | Prefix of the Git tag for the package version, the same as `MinVerTagPrefix`. The plan holds the full tag. |
+| `symbols` | `false` for a package without a `.snupkg` file. |
+| `project` | A value for your workflow. The tool copies it to the plan. |
+| `together` | `true` if the packages of the group must always share a release and a version. |
+
+The [plan tool](../Sources/NuGet/release_plan.py) reads a selection with spaces, commas or line breaks between entries.
+
+| Entry | Meaning |
+| --- | --- |
+| `Some.Analyzers=1.0.1` | One package |
+| `main=5.0.0` | All packages of a group |
+| `all=5.0.0` | All packages of the file |
+| `-Some.Analyzers` or `-main` | Leave out a package or a group |
+
+A package entry wins over a group, and a group wins over `all`.
+For example, `all=5.0.0 Some.Analyzers=1.2.0` releases everything and gives the analyzers a version of their own.
+An unknown name, a missing version, a conflict or an entry without effect stops the tool.
+
+```powershell
+python .tools/Sources/NuGet/release_plan.py --packages .github/nuget-packages.json --select="main=5.0.0" --output plan.json
+```
+
+Name every dependency from the manifest. The inspection stops on any other one, because a project reference
+can take the version of the package that you pack instead of the version that you release.
+
+The tool reads the published versions from nuget.org and stops if one of the selected versions exists.
+In a manual run, it also stops if a planned tag points at another commit.
+A `v` tag must be the only version tag of the commit. The release tool repeats this check before publication.
+The workflow creates the tags after publication.
+
+It writes the plan and a table with the latest versions. In GitHub Actions the table also goes to the run summary.
+
+For a published GitHub release, use `--release main` instead of `--select`.
+The group takes the version of the tag. If NuGet already has the whole group from the same commit,
+with all symbol packages, the tool writes `published=true` to `GITHUB_OUTPUT`.
+The workflow can then end without an upload. If symbols are missing, finish the run that sent the packages.
+
+Build each package with the version from the plan. MinVer accepts it as `-p:MinVerVersionOverride=<version>`.
+Save the plan as an artifact. Pass `--plan plan.json` to the release tool for inspection and publication.
+The digest also covers the plan. The tool accepts a plan only from a published release or a manual run,
+and only for the commit in `GITHUB_SHA`.
+Use one concurrency group for all runs that publish. In a manual run, the workflow must check the branch and the builds of that commit.
+
 ## Build and inspect
 
 Run commands from the library root. GitHub supplies `GITHUB_REPOSITORY` and `GITHUB_SHA`.
@@ -81,8 +151,10 @@ Put each portable PDB in a separate `.snupkg` next to its `.nupkg`.
 2. Save both file types together as the `packages` artifact of this run.
 3. Before login, download the artifact into an empty `packages` directory.
    Run the Python command for the same profile. It compares the release with the package metadata
-   and writes `digest` to `GITHUB_OUTPUT`. The digest covers the ordered files and the role of the bundle.
+   and writes `digest` to `GITHUB_OUTPUT`. The digest covers the ordered files, their versions and dependencies.
    Pass this step output to the next job.
+
+The verifier needs a `.snupkg` for each `.nupkg`. Keep packages without symbols in another folder at this step.
 
 For SteamWebApiLib, use one library.
 
@@ -104,7 +176,7 @@ python .tools/Sources/NuGet/release.py --package Acolyte.CSharp --package Acolyt
 Keep the branch and build gates in the caller for both release types.
 The tag and the tip of `master` must point to the same commit.
 Require a successful push build for that commit. Rebuild the tag before inspection.
-Serialize runs per tag. Recheck the tag before login.
+Serialize all runs that publish. Recheck the tag before login.
 Grant OIDC access only to the publish job in the protected `nuget` environment.
 
 Download the same artifact again. Restore the [journal](#restore-the-journal) before a retry.
@@ -113,7 +185,8 @@ Set `PACKAGE_DIGEST` from inspection and
 Repeat the Python command with `--publish`. This sends real packages to nuget.org.
 The tool compares the digest and all existing archives before the first write.
 Only the repository signature can differ. A conflict stops the run.
-Send independent libraries in order with `--no-symbols`, then the bundle, then the separate symbol packages.
+Send independent libraries in order with `--no-symbols`, then the packages that depend on them,
+then the separate symbol packages.
 Each group waits together for the index before the next group starts.
 An accepted upload still needs a matching download.
 
