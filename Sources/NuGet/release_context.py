@@ -54,7 +54,9 @@ def _tags(commit):
     if _git("rev-parse", "--is-shallow-repository", "HEAD")[:2] != ["false", commit]:
         raise ValueError("Use a full checkout at the release commit.")
     # Git lists an annotated tag twice. The second line, with ^{}, holds the commit.
-    lines = [line.split(" ", 1) for line in _git("show-ref", "--tags", "--dereference") if line]
+    # Without any tag, show-ref fails.
+    output = _git("show-ref", "--tags", "--dereference") if any(_git("tag", "--list")) else []
+    lines = [line.split(" ", 1) for line in output if line]
     return {ref.removeprefix("refs/tags/").removesuffix("^{}"): sha for sha, ref in lines}
 
 
@@ -78,8 +80,7 @@ def _require_unique_tag(tag, commit):
 
 def require_available_tag(tag, commit):
     """Make sure that a tag for this commit can follow the publication."""
-    # A repository without tags makes show-ref fail.
-    tags = _tags(commit) if _git("tag", "--list") != [""] else {}
+    tags = _tags(commit)
     if tags.get(tag, commit) != commit:
         raise ValueError(f"The tag {tag} points at another commit.")
     if VERSION.fullmatch(tag.removeprefix("v")):

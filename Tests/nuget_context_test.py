@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from Sources.NuGet.release_context import release_version
+from Sources.NuGet.release_context import release_version, require_available_tag
 
 
 class ReleaseContextTests(unittest.TestCase):
@@ -132,6 +132,12 @@ class ReleaseContextTests(unittest.TestCase):
         Path(".git/shallow").write_bytes((self.commit + "\n").encode())
         with self.assertRaisesRegex(ValueError, "full checkout"):
             release_version(self.commit)
+
+    def test_a_checkout_without_tags_must_have_the_full_history(self):
+        require_available_tag("v1.0.0", self.commit)
+        Path(".git/shallow").write_bytes((self.commit + "\n").encode())
+        with self.assertRaisesRegex(ValueError, "full checkout"):
+            require_available_tag("v1.0.0", self.commit)
 
     def test_other_version_on_the_same_commit_is_ambiguous(self):
         self.event("v1.0.0")
