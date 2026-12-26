@@ -1,7 +1,7 @@
 # GitHub bot for coding agents
 
 The launcher uses a GitHub App for the GitHub CLI and the local GitHub MCP server.
-The local profile selects the default author in the client rules: the app or the owner account.
+The local profile selects the default author in the instructions: the app or the owner account.
 The launcher never changes the active CLI account or global Git configuration.
 
 ## Before installation
@@ -30,7 +30,7 @@ Do not place keys, credentials, downloaded programs or personal configuration in
 
 Run the following commands in the checkout on each host. To update the installed Python files, add `-Update`.
 The installer preserves credentials and local data. The launcher runs the installed copy.
-After an upgrade, run `./Invoke-GitHubBot.ps1 configure` on each configured host to update the client rules.
+After an upgrade, run `./Invoke-GitHubBot.ps1 configure` on each configured host to replace the old rules with a command reference.
 The controller can also update those rules with `-Setup --hosts` and the target names.
 
 ```powershell
@@ -56,21 +56,24 @@ Restart both clients after an update.
 
 ## Choose the default identity
 
-The `default_identity` setting selects the rules that setup writes for Claude Code and Codex.
+Run `./Invoke-GitHubBot.ps1 instructions` before GitHub work or a commit.
+On Linux, run `python3 -I -B "$HOME/<install_dir>/bot.py" instructions` with the install directory from the profile.
+This offline command reads the current `default_identity` without opening a key or contacting GitHub.
+Setup puts only the command reference in the personal files of Claude Code and Codex.
 It does not change the launcher commands. Without `--as`, `gh` in the launcher always uses the app.
 
-| Value | Default author in the client rules | Other author |
+| Value | Default author in the output | Other author |
 | --- | --- | --- |
 | `bot` or no setting | The app, through the launcher and the local MCP server | The owner account, for one action that the owner requests |
 | `owner` | The owner account, through the plain GitHub CLI | The app, for work that the owner assigns to it |
 
 Each host reads its own profile. The controller does not copy this setting to a target.
-To change the default, edit the profile on that host. Then run `./Invoke-GitHubBot.ps1 configure` there and start new client sessions.
+To change the default, edit the profile on that host. Run `instructions` again to check the result.
 The `status` action prints the default identity of the host.
 
 Setup replaces only the rules that it wrote for the current profile values. It keeps the other text of the file.
 If the file holds edited rules or a second copy, the command stops with "The GitHub instructions changed".
-Remove that text, then run `configure` again. Keep your own rules in a separate section with your own wording.
+Review the differences before you restore the original block and run `configure` again.
 
 ### Owner default
 
@@ -121,7 +124,7 @@ With `--as`, the launcher supports issue and pull request commands. For a discus
 `--repository-id`, `--category-id`, `--title` and `--body`. It refuses raw API calls and merges.
 
 For `pr create`, pass `--head` and an existing remote branch. Git transfers and signatures use separate credentials.
-A PR request does not change commit authors. With the bot default, the client rules give each new agent commit the bot name and email.
+A PR request does not change commit authors. With the bot default, the instructions give each new agent commit the bot name and email.
 Preserve existing authors and signing requirements. A request to use the other account applies only to the named operation.
 
 ## External repositories

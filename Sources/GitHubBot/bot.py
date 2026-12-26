@@ -104,7 +104,10 @@ Never repeat an uncertain write. Read the remote state first.
 """
 RULE = OWNER_RULE if OWNER_FIRST else BOT_RULE
 # Each text that setup wrote. A longer rule comes before the rule that it extends.
-MANAGED = (BOT_RULE, OWNER_RULE, BASE_RULE, PREVIOUS_RULE)
+POINTER = f"""
+Before any GitHub action, push or commit, run `python3 -I -B "$HOME/{FOLDER}/bot.py" instructions` and follow its output. Stop and report any failure.
+"""
+MANAGED = (BOT_RULE, OWNER_RULE, BASE_RULE, PREVIOUS_RULE, POINTER)
 
 
 def require(ok, message):
@@ -779,7 +782,7 @@ def probe(info, pem):
 
 def with_rule(content):
     """
-    Return the instruction text with the selected rules. Refuse rules that setup did not write.
+    Replace only a complete managed block with the offline command.
     """
     changed = "The GitHub instructions changed. Check the file first."
     rest = content.replace(b"\r\n", b"\n")
@@ -791,9 +794,10 @@ def with_rule(content):
     # A generated line outside a complete block shows an edit or a partial copy.
     lines = {line for rule in MANAGED for line in rule.encode().split(b"\n") if line}
     require(len(found) <= 1 and not any(line in rest for line in lines), changed)
-    target = RULE.strip().encode()
+    require(f'{FOLDER}/bot.py" instructions'.encode() not in rest, changed)
+    target = POINTER.strip().encode()
     if not found:
-        return content + RULE.encode()
+        return content + POINTER.encode()
     old = found[0]
     if old == target:
         return content
@@ -921,7 +925,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["check", "receive", "serve", "status", "gh", "restore", "fingerprint", "configure"],
+        choices=["check", "receive", "serve", "status", "gh", "restore", "fingerprint", "configure", "instructions"],
     )
     parser.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
@@ -934,6 +938,10 @@ def main():
         repo = profile_config.repository_name(targets[0])
     elif options.args and action != "gh":
         parser.error("Only gh and serve accept extra arguments.")
+    if action == "instructions":
+        require(BOT_ID, "Set bot_id in the local profile first.")
+        print(RULE.strip())
+        return
     if action == "configure":
         configure()
         return
@@ -976,7 +984,7 @@ def main():
             _, active, edits = changes()
             require(active and not edits, "Run setup again to finish the configuration.")
             print(info["slug"] + "[bot] can read the test repository.")
-            print("Default identity in the client rules:", PERSONAL if OWNER_FIRST else BOT_LOGIN)
+            print("Default identity in instructions:", PERSONAL if OWNER_FIRST else BOT_LOGIN)
         else:
             verify_server()
             os.chdir(ROOT)

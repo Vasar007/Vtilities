@@ -648,33 +648,28 @@ class LauncherTest(unittest.TestCase):
             path.write_bytes(("keep\n" + rule + "end\n").replace("\n", "\r\n").encode())
         for path, data, original in self.bot.changes()[2]:
             if path.suffix == ".md":
-                self.assertEqual(data, ("keep\n" + self.bot.RULE + "end\n").replace("\n", "\r\n").encode())
+                self.assertEqual(data, ("keep\n" + self.bot.POINTER + "end\n").replace("\n", "\r\n").encode())
             self.bot.atomic(path, data, original)
         self.assertFalse(self.bot.changes()[2])
 
-    def test_default_identity_selects_the_rules_and_migrates_both_ways(self):
+    def test_instructions_follow_the_profile_without_rewriting_clients_or_loading_keys(self):
         claude, codex = self.client_files()
         owner = self.load_bot(default_identity="owner")
         unset = self.load_bot(default_identity=None)
-        original = ("keep\n" + unset.RULE + "end\n").replace("\n", "\r\n").encode()
-        claude.write_bytes(original)
-        for launcher, default, other in (
-            (owner, "publish to GitHub as `example-owner` with the plain `gh` CLI", "## GitHub bot"),
-            (unset, "By default, publish as `example-agent[bot]`", "## GitHub identity"),
-            (owner, "run `gh api user --jq .login` in the same shell", "Do not use plain `gh`"),
-        ):
+        claude.write_bytes(("keep\r\n" + owner.OWNER_RULE.replace("\n", "\r\n") + "end\r\n").encode())
+        codex.write_bytes(unset.BOT_RULE.encode())
+        for launcher in (owner, unset, owner):
             for path, data, before in launcher.changes()[2]:
                 launcher.atomic(path, data, before)
             self.assertFalse(launcher.changes()[2])
-            for path in (claude, codex):
-                text = path.read_text()
-                self.assertIn(default, text)
-                self.assertNotIn(other, text)
-                self.assertEqual(text.count("## GitHub "), 1)
-            self.assertTrue(claude.read_bytes().startswith(b"keep\r\n\r\n## GitHub "))
-            self.assertTrue(claude.read_bytes().endswith(b"\r\nend\r\n"))
-            if launcher is unset:
-                self.assertEqual(claude.read_bytes(), original)
+            self.assertEqual(claude.read_bytes(), ("keep\n" + owner.POINTER + "end\n").replace("\n", "\r\n").encode())
+            self.assertEqual(codex.read_bytes(), owner.POINTER.encode())
+            self.assertIn('bot.py" instructions', launcher.POINTER)
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["bot.py", "instructions"]), redirect_stdout(output):
+                launcher.main()
+            expected = owner.OWNER_RULE if launcher is owner else unset.BOT_RULE
+            self.assertEqual(output.getvalue().strip(), expected.strip())
 
     def test_rules_that_setup_did_not_write_stop_both_defaults(self):
         claude, codex = self.client_files()
@@ -686,6 +681,9 @@ class LauncherTest(unittest.TestCase):
                 "## GitHub identity\ncustom text\n",
                 owner.BOT_RULE + owner.OWNER_RULE,
                 launcher.RULE + launcher.RULE,
+                launcher.POINTER + launcher.POINTER,
+                launcher.POINTER + launcher.RULE,
+                launcher.POINTER.replace("Stop and report any failure.", "Retry."),
                 launcher.RULE + "\n## GitHub identity\nmy own rules\n",
                 launcher.RULE.replace("Never repeat an uncertain write.", "Retry once."),
             ):
@@ -717,4 +715,4 @@ class LauncherTest(unittest.TestCase):
                 redirect_stdout(output),
             ):
                 launcher.main()
-            self.assertIn("Default identity in the client rules: " + expected, output.getvalue())
+            self.assertIn("Default identity in instructions: " + expected, output.getvalue())
