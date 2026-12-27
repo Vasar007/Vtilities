@@ -31,3 +31,4 @@ TestResults/
 .idea/
 .DS_Store
 Thumbs.db
+/.worktrees/
