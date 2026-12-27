@@ -190,13 +190,17 @@ then the separate symbol packages.
 Each group waits together for the index before the next group starts.
 An accepted upload still needs a matching download.
 
-Indexing took about eight minutes in a release. Each group gets 15 minutes for visibility.
+Each group gets 30 minutes for visibility. In six releases of the two libraries, most groups needed 3 to 12 minutes.
+One [release](https://github.com/Vasar007/SteamWebApiLib/actions/runs/52156196552) needed about 17 minutes.
+If a file is still missing after the limit, the run stops. [Recover the run](#restore-the-journal) later. The retry waits for the file again.
 The tool pauses 15 seconds between reads on 404, 429, server errors and interrupted downloads.
 Only a file with no prior attempt or evidence on the feed can qualify after three consecutive 404 responses.
 The tool repeats the lookup before upload. A temporary 404 after acceptance triggers reads only.
 
 Request the [one-hour key](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing) immediately before publication.
 The tool stops new uploads after 50 minutes to leave time for the last request.
+This limit covers all groups. If the libraries and the bundle need about 48 minutes together, no time remains for the symbols.
+The run then stops, and a retry of the publish job sends the rest with a fresh key.
 Allow time for the remaining reads and journal upload in the job timeout.
 
 ## Restore the journal

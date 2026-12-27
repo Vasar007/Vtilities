@@ -104,6 +104,26 @@ class ReleaseTests(unittest.TestCase):
         self.remote[self.urls[path]] = path.read_bytes()
         return subprocess.CompletedProcess(command, 0)
 
+    def slow_index(self, delays):
+        """Hide each accepted file for its delay in seconds. Return the times of the pushes and of visibility."""
+        visible = {}
+        pushed = []
+
+        def accept(command):
+            path = Path(command[3])
+            visible[self.urls[path]] = self.now + delays[self.paths.index(path)]
+            pushed.append(self.now)
+            return self.upload(command)
+
+        def delayed(url, timeout):
+            if url in visible and self.now < visible[url]:
+                raise HTTPError(url, 404, "Pending", {}, None)
+            return self.download(url, timeout)
+
+        self.push.side_effect = accept
+        self.read.side_effect = delayed
+        return pushed, visible
+
     def inspect(self):
         release.main(self.args)
         self.read.assert_not_called()
@@ -312,23 +332,7 @@ class ReleaseTests(unittest.TestCase):
         )
         self.urls[self.paths[3]] = "https://www.nuget.org/api/v2/symbolpackage/Acolyte.CSharp/3.1.0-rc.1"
         self.inspect()
-        delays = [600, 480, 420, 360, 540, 600]
-        visible = {}
-        pushed = []
-
-        def accept(command):
-            path = Path(command[3])
-            visible[self.urls[path]] = self.now + delays[self.paths.index(path)]
-            pushed.append(self.now)
-            return self.upload(command)
-
-        def delayed(url, timeout):
-            if url in visible and self.now < visible[url]:
-                raise HTTPError(url, 404, "Pending", {}, None)
-            return self.download(url, timeout)
-
-        self.push.side_effect = accept
-        self.read.side_effect = delayed
+        pushed, visible = self.slow_index([600, 480, 420, 360, 540, 600])
         self.publish()
         self.assertEqual(self.uploads(), self.paths)
         self.assertLess(pushed[1], visible[self.urls[self.paths[0]]])
@@ -339,6 +343,13 @@ class ReleaseTests(unittest.TestCase):
         self.push.reset_mock()
         self.publish()
         self.push.assert_not_called()
+
+    def test_twenty_minutes_of_indexing_in_every_group_fit_in_one_run(self):
+        self.fixtures()
+        self.inspect()
+        self.slow_index([20 * 60] * 6)
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
 
     def test_prerelease_bundle_rejects_stable_dependency_and_wrong_case(self):
         self.fixtures(version="3.1.0-preview.7")
@@ -427,6 +438,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.now, 50 * 60)
         self.assertEqual(self.uploads(), self.paths[:1])
         self.push.side_effect = self.upload
+        self.publish()
+        self.assertEqual(self.uploads(), self.paths)
+
+    def test_two_very_slow_groups_leave_the_symbols_to_a_retry(self):
+        self.fixtures()
+        self.inspect()
+        self.slow_index([28 * 60] * 6)
+        with self.assertRaisesRegex(SystemExit, "fresh key"):
+            self.publish()
+        self.assertEqual(self.uploads(), self.paths[:3])
         self.publish()
         self.assertEqual(self.uploads(), self.paths)
 

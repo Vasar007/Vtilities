@@ -20,7 +20,9 @@ else:
     from release_plan import PACKAGE_ID, Package, read_plan, require_available_tags, symbol_url, upload_order
 
 
-INDEX_WAIT = 15 * 60
+# Per wait for a group or a lookup. NuGet needed 17 minutes for one release.
+INDEX_WAIT = 30 * 60
+# Per run, because the temporary key expires after an hour.
 WRITE_WINDOW = 50 * 60
 POLL_INTERVAL = 15
 ABSENCE_READS = 3
