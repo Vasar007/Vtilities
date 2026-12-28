@@ -1,4 +1,7 @@
 BeforeAll {
+    $project = Join-Path $PSScriptRoot '../Sources/Video'
+    & cargo build --locked --release --manifest-path "$project/Cargo.toml" --target-dir "$project/target"
+    if ($LASTEXITCODE) { throw 'Cannot build the video worker.' }
     Import-Module "$PSScriptRoot/../Sources/Vtilities/Vtilities.psd1" -Force
 }
 
@@ -15,6 +18,73 @@ Describe 'Video file selection' {
 
     It 'rejects odd frame dimensions before it invokes FFmpeg' {
         { Convert-VideoFolder $TestDrive -Resolution 641:480 } | Should -Throw '*even width*'
+    }
+
+    It 'previews without FFmpeg and fails before creating a folder on a real run' {
+        $source = Join-Path $TestDrive 'preview.mkv'
+        Set-Content -LiteralPath $source -Value 'unused'
+        $oldPath = $env:PATH
+        try {
+            $env:PATH = $TestDrive
+            Compress-Video $source 'absent/out.mkv' -WhatIf
+            Convert-VideoFolder $TestDrive -Resolution 64:48 -WhatIf
+            { Compress-Video $source 'absent/out.mkv' } | Should -Throw '*ffmpeg*PATH*'
+            { Convert-VideoFolder $TestDrive -Resolution 64:48 } | Should -Throw '*ffmpeg*PATH*'
+        } finally {
+            $env:PATH = $oldPath
+        }
+        Test-Path -LiteralPath "$TestDrive/absent" | Should -BeFalse
+        Test-Path -LiteralPath "$TestDrive/Converted" | Should -BeFalse
+    }
+}
+
+Describe 'FFmpeg output failures' -Skip:(!$IsLinux) {
+    BeforeAll {
+        $bin = Join-Path $TestDrive 'ffmpeg'
+        @'
+#!/bin/sh
+set -eu
+if [ "$2" = "-encoders" ]; then
+    echo " V..... h264_nvenc fixture"
+    exit 0
+fi
+for last do :; done
+case "$last" in
+    *.mp4) : > "$last" ;;
+    *.mkv)
+        printf original > "$(dirname "$last")/../race.mkv"
+        printf new > "$last"
+        ;;
+    *) exit 1 ;;
+esac
+'@ | Set-Content -LiteralPath $bin
+        & chmod +x $bin
+        $source = Join-Path $TestDrive 'in.mp4'
+        Set-Content -LiteralPath $source -Value 'unused'
+    }
+
+    BeforeEach {
+        $oldPath = $env:PATH
+        $env:PATH = "${TestDrive}:$oldPath"
+    }
+
+    AfterEach { $env:PATH = $oldPath }
+
+    It 'refuses a missing encoder before creating a folder' {
+        { Compress-Video $source 'absent/out.mp4' } | Should -Throw '*does not list hevc_nvenc*'
+        Test-Path -LiteralPath "$TestDrive/absent" | Should -BeFalse
+    }
+
+    It 'rejects empty output after a successful exit' {
+        { Compress-Video $source 'empty.mp4' -UseH264 } | Should -Throw '*empty*'
+        Test-Path -LiteralPath "$TestDrive/empty.mp4" | Should -BeFalse
+        Get-ChildItem -LiteralPath $TestDrive -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
+    }
+
+    It 'keeps a file that appears during conversion' {
+        { Compress-Video $source 'race.mkv' -UseH264 } | Should -Throw
+        Get-Content -LiteralPath "$TestDrive/race.mkv" -Raw | Should -BeExactly 'original'
+        Get-ChildItem -LiteralPath $TestDrive -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
     }
 }
 
@@ -51,6 +121,65 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
         $failure = { Compress-Video $clip 'invalid.mp4' -MergeAudioTracks -UseCpu -UseH264 } | Should -Throw -PassThru
         $failure.Exception.Message | Should -Match 'ffmpeg failed \(exit -?[1-9]\d*\)\. \S'
         Test-Path -LiteralPath (Join-Path $folder 'invalid.mp4') | Should -BeFalse
+        Get-ChildItem -LiteralPath $folder -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
+    }
+
+    It 'refuses the input itself and a linked output folder' {
+        $hash = (Get-FileHash -LiteralPath $clip).Hash
+        { Compress-Video $clip $clip -UseCpu -UseH264 } | Should -Throw '*already exists*'
+        (Get-FileHash -LiteralPath $clip).Hash | Should -BeExactly $hash
+        $link = Join-Path $TestDrive 'link'
+        $kind = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        $null = New-Item -Path $link -ItemType $kind -Target $folder
+        try {
+            { Compress-Video $clip "$link/new/out.mkv" -UseCpu -UseH264 } | Should -Throw '*through a link*'
+            Test-Path -LiteralPath "$folder/new" | Should -BeFalse
+        } finally {
+            [IO.Directory]::Delete($link)
+        }
+    }
+
+    It 'copies every audio stream or mixes only the first two into AAC' {
+        $audio = Join-Path $TestDrive 'tracks.mkv'
+        & ffmpeg -nostdin -loglevel error -i $clip -f lavfi -i 'sine=frequency=440:duration=1' `
+            -f lavfi -i 'sine=frequency=880:duration=1' -f lavfi -i 'sine=frequency=220:duration=2' `
+            -map 0:v -map 1:a -map 2:a -map 3:a -c:v copy -c:a pcm_s16le $audio
+        if ($LASTEXITCODE) { throw 'Cannot create the audio fixture.' }
+        Compress-Video $audio 'copy.mkv' 500k -UseCpu -UseH264
+        $probe = @('-v', 'error', '-select_streams', 'a', '-show_packets', '-show_data_hash', 'sha256',
+            '-show_entries', 'packet=stream_index,data_hash', '-of', 'csv=p=0')
+        $packets = & ffprobe @probe $audio
+        $packets.Count | Should -BeGreaterThan 0
+        (& ffprobe @probe "$TestDrive/copy.mkv") | Should -BeExactly $packets
+
+        Compress-Video $audio 'mix.mp4' -UseCpu -UseH264 -MergeAudioTracks
+        $streams = & ffprobe -v error -select_streams a -show_entries stream=codec_name,duration -of json "$TestDrive/mix.mp4" |
+            ConvertFrom-Json
+        $streams.streams.Count | Should -Be 1
+        $streams.streams[0].codec_name | Should -BeExactly 'aac'
+        [double]$streams.streams[0].duration | Should -BeLessThan 1.5
+        & ffmpeg -nostdin -loglevel error -i $audio -filter_complex '[0:a:0][0:a:1]amix' -vn -c:a aac "$TestDrive/reference.m4a"
+        if ($LASTEXITCODE) { throw 'Cannot create the reference mix.' }
+        $hashes = @('-v', 'error', '-select_streams', 'a', '-show_packets', '-show_data_hash', 'sha256',
+            '-show_entries', 'packet=data_hash', '-of', 'csv=p=0')
+        $expected = & ffprobe @hashes "$TestDrive/reference.m4a"
+        $expected.Count | Should -BeGreaterThan 0
+        (& ffprobe @hashes "$TestDrive/mix.mp4") | Should -BeExactly $expected
+    }
+
+    It 'uses the current folder for a relative output folder and encodes HEVC' {
+        $inputFolder = Join-Path $TestDrive 'hevc'
+        Initialize-Directory $false $inputFolder
+        Copy-Item -LiteralPath $clip -Destination "$inputFolder/source.MP4"
+        Push-Location -LiteralPath $TestDrive
+        try {
+            Convert-VideoFolder ./hevc -OutputFolderPath './out [1]' -UseCpu -Resolution 128:96
+        } finally {
+            Pop-Location
+        }
+        $output = Join-Path $TestDrive 'out [1]/Resized source.MP4'
+        & ffprobe -v error -select_streams v -show_entries stream=codec_name -of csv=p=0 $output |
+            Should -BeExactly 'hevc'
     }
 
     It 'finishes valid clips after failures, then retries only the missing outputs' {
