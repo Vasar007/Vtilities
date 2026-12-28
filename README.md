@@ -32,6 +32,8 @@ For .NET libraries, see [NuGet releases](Docs/Vtilities%20-%20NuGet.md) to valid
 
 ## Files and video
 
+For [video commands](Docs/Vtilities%20-%20Installation.md#video), put FFmpeg on PATH.
+
 ```powershell
 ./Import-Vtilities.ps1
 Compress-ArchiveSafe -EnableLogging $false -SourcePath ./Logs -TargetFileName ./Logs.zip
@@ -40,7 +42,7 @@ Convert-VideoFolder ./Clips -Resolution 1280:720 -UseCpu -UseH264
 ```
 
 Choose a new output file. The commands keep the input and refuse to replace an existing output.
-For video, install FFmpeg on PATH. The default encoder uses NVIDIA hardware.
+The default video encoder uses NVIDIA hardware.
 Use `-UseCpu` for software encoding. `Convert-Videos` is an alias for `Convert-VideoFolder`.
 
 ## More information
