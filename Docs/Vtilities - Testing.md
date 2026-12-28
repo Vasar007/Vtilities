@@ -23,10 +23,13 @@ It runs the analyzer before Pester. To investigate a client issue, run the focus
 ```
 
 Tests use temporary files, fake clients and generated video.
-On Windows, the tests compile a [transport fixture](../Tests/ClientTransport.rs) to stand in for SSH and WSL.
-It records each request and simulates a timeout, a lost reply and a version mismatch.
 The Linux transport test drops a reply after an update. It verifies that the next request only reads the version.
 Do not use a real host or an account token in a test.
+
+## Client worker tests
+
+On Windows, the tests compile a [transport fixture](../Tests/ClientTransport.rs) to stand in for SSH and WSL.
+It records each request and simulates a timeout, a lost reply and a version mismatch.
 
 For changes to the worker, check the Rust code from the repository root.
 
