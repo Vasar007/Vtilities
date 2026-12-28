@@ -27,15 +27,21 @@ flowchart TD
     Read --> Change{Update requested?}
     Change -->|No| Report[Report the result]
     Change -->|Yes| Update[Run the installer once]
-    Update --> Verify[Read the installed version]
+    Update -->|Success or lost reply| Verify[Read the installed version]
     Verify -->|Confirmed| Report
     Verify -->|No reply| Retry[Retry the read on SSH]
     Retry --> Report
 ```
 
+PowerShell selects the targets, asks for approval and displays the results.
+Each job starts the [Rust worker](Vtilities%20-%20Installation.md#build-the-client-worker) for one target.
+The worker owns the client processes and their timeouts. It sends each result to PowerShell as a line of JSON.
 The default limit is four concurrent jobs. Set `-ThrottleLimit` to change it or use `-Sequential`.
 Each job runs one client at a time. In a normal run, both clients share one SSH or WSL session per target.
 `-TimeoutSeconds` limits each client operation. The default is 600 seconds.
+Windows uses a local mutex to block a second writer. The Bash session holds a file lock across both clients.
+If the reply to an update or installation is lost, the worker only reads the version again.
+It reports `Unverified` if it cannot confirm the change. It never repeats the write.
 If you stop an installer, read the installed version before you try again.
 
 ## Read the table

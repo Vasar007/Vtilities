@@ -113,5 +113,7 @@ foreach ($client in $Tool) {
         { Get-ClientTarget $config } | Should -Throw '*Duplicate destination*'
         '[{"Name":"A","Kind":"SSH","Host":"-V"}]' | Set-Content $config
         { Get-ClientTarget $config } | Should -Throw '*host alias*'
+        '[{"Name":"A","Kind":"SSH","Host":"demo","User":["tester"]}]' | Set-Content $config
+        { Get-ClientTarget $config } | Should -Throw '*user name*'
     }
 }

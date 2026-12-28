@@ -22,7 +22,9 @@ function Get-ClientTarget {
         if ($site.Kind -eq 'SSH' -and ($site['Host'] -isnot [string] -or $site.Host -notmatch '\A[a-z0-9_][a-z0-9._-]*\z')) {
             throw 'An SSH target needs a valid host alias.'
         }
-        if ($site['User'] -and $site.User -cnotmatch '\A[a-z_][a-z0-9_-]*\z') { throw 'Invalid user name.' }
+        if ($site['User'] -and ($site.User -isnot [string] -or $site.User -cnotmatch '\A[a-z_][a-z0-9_-]*\z')) {
+            throw 'Invalid user name.'
+        }
         $endpoint = if ($site.Kind -eq 'SSH') { "SSH/$($site.Host)" } else { $site.Kind }
         if ($endpoints[$endpoint]) { throw "Duplicate destination $endpoint." }
         $endpoints[$endpoint] = $true

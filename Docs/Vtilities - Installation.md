@@ -17,6 +17,25 @@ On Linux, use `pwsh -File ./ai-version.ps1` from a Bash prompt.
 If you have only one client, select it with `-Tool claude` or `-Tool codex`.
 Use `./Import-Vtilities.ps1 -Force` to reload the module after a change.
 
+## Build the client worker
+
+Only the client commands need this worker. Build it on the machine that starts the commands.
+Use stable Rust 1.88 or later with Cargo and a linker. On Windows with MSVC, use the C++ build tools and Windows SDK.
+Run this command from the repository root.
+
+```powershell
+./Build-AiCli.ps1
+```
+
+Cargo downloads the dependencies in [Cargo.lock](../Sources/AiCli/Cargo.lock) on the first build.
+The output is `.local/AiCli/release/vtilities-ai` on Linux and `.local/AiCli/release/vtilities-ai.exe` on Windows.
+For another machine with the same OS, architecture and compatible system libraries, copy just that binary
+to the same path in a checkout of the same commit. On Linux, keep the execute bit.
+
+The PowerShell commands start this file directly. They never run Cargo or download a worker.
+After a change to the worker or its embedded Bash script, rebuild or replace the binary.
+You need no Rust tools on the target machines or on a machine that uses the copied binary.
+
 ## File operations
 
 `Remove-ItemSafe` asks for approval. To remove a folder with content, you must also pass `-Recurse`.

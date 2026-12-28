@@ -4,6 +4,7 @@
 
 Use PowerShell 7 with PSResourceGet, FFmpeg and ffprobe on PATH.
 Use Python 3.11 or later for the Python tests.
+The client tests [build the Rust worker](Vtilities%20-%20Installation.md#build-the-client-worker) once per test run.
 The [NuGet tests](Vtilities%20-%20NuGet.md) also need Git and the .NET SDK 10 or later.
 They build a temporary library with no package feed and simulate NuGet reads and uploads.
 The [GitHub bot tests](Vtilities%20-%20GitHub%20Bot.md) use fake profiles, command results and API replies.
@@ -22,8 +23,18 @@ It runs the analyzer before Pester. To investigate a client issue, run the focus
 ```
 
 Tests use temporary files, fake clients and generated video.
+On Windows, the tests compile a [transport fixture](../Tests/ClientTransport.rs) to stand in for SSH and WSL.
+It records each request and simulates a timeout, a lost reply and a version mismatch.
 The Linux transport test drops a reply after an update. It verifies that the next request only reads the version.
 Do not use a real host or an account token in a test.
+
+For changes to the worker, check the Rust code from the repository root.
+
+```powershell
+cargo fmt --manifest-path Sources/AiCli/Cargo.toml --check
+rustfmt --edition 2024 --check Tests/ClientTransport.rs
+cargo clippy --locked --manifest-path Sources/AiCli/Cargo.toml --target-dir .local/AiCli --all-targets -- -D warnings
+```
 
 ## Client command parameters
 

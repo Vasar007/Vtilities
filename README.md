@@ -6,8 +6,11 @@ Check or update Claude Code and Codex across machines, run GitHub commands as a 
 ## Start here
 
 Clone this repository and open PowerShell in its root folder.
+For client commands, [build the Rust worker once](Docs/Vtilities%20-%20Installation.md#build-the-client-worker)
+or copy a matching binary from a trusted build.
 
 ```powershell
+./Build-AiCli.ps1
 ./ai-version.ps1
 ./ai-update.ps1 -WhatIf
 ./ai-update.ps1 -Tool codex

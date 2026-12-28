@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PowerShell sends one request at a time. Only the client can produce data lines.
+# The worker sends one request at a time. Only the client can produce data lines.
 set -u
 cd "$HOME" || exit 1
 export PATH="$HOME/.local/bin:$PATH"

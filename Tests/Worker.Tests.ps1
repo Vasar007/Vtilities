@@ -1,4 +1,5 @@
 BeforeAll {
+    & "$PSScriptRoot/../Build-AiCli.ps1"
     $script:worker = Join-Path $PSScriptRoot '../Sources/AiCli/Worker.ps1'
     function New-TestClient {
         param([string]$Name)
@@ -6,6 +7,10 @@ BeforeAll {
             Set-Content -LiteralPath "$bin/$Name.ps1" -Value @'
 $name = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
 $state = "$PSScriptRoot/$name.state"
+if (Test-Path "$PSScriptRoot/$name.progress") {
+    [Console]::Write("Checking...`rcodex-cli 1.2.3-beta.1+build`r")
+    exit 0
+}
 if (Test-Path "$PSScriptRoot/$name.slow") { Start-Sleep 30 }
 $version = if (Test-Path $state) { Get-Content $state } else { '1.0.0' }
 if ($args[0] -eq 'update') {
@@ -50,6 +55,72 @@ else echo "$version (Claude Code)"; fi
     }
 }
 
+Describe 'Client commands with Windows transport fixtures' -Skip:(!$IsWindows) {
+    BeforeAll {
+        $script:root = Split-Path $PSScriptRoot
+        $script:fixture = Join-Path $TestDrive 'transport.exe'
+        rustc --edition 2024 "$PSScriptRoot/ClientTransport.rs" -o $fixture
+        if ($LASTEXITCODE) { throw 'Could not compile the transport fixture.' }
+    }
+
+    BeforeEach {
+        $script:systemRoot = $env:SystemRoot
+        $script:fakeRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        $script:ssh = "$fakeRoot/System32/OpenSSH"
+        $script:wsl = "$fakeRoot/System32"
+        $null = New-Item -ItemType Directory -Path $ssh -Force
+        Copy-Item -LiteralPath $fixture -Destination "$ssh/ssh.exe"
+        Copy-Item -LiteralPath $fixture -Destination "$wsl/wsl.exe"
+        $script:config = "$fakeRoot/targets.json"
+        '[{"Name":"Remote","Kind":"SSH","Host":"fixture.invalid","Aliases":["R"]},{"Name":"Linux","Kind":"WSL","User":"tester"}]' |
+            Set-Content -LiteralPath $config
+        $env:SystemRoot = $fakeRoot
+    }
+
+    AfterEach { $env:SystemRoot = $systemRoot }
+
+    It 'reads both targets in configuration order and keeps previews read-only' {
+        Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value normal
+        Set-Content -LiteralPath "$wsl/mode" -NoNewline -Value normal
+        $rows = & "$root/ai-version.ps1" -ConfigPath $config -Target Linux,R,Remote -ThrottleLimit 2 -PassThru
+        $LASTEXITCODE | Should -Be 0
+        $rows.Target -join ',' | Should -Be 'Remote,Remote,Linux,Linux'
+        $rows.Version -join ',' | Should -Be '2.0.0,1.0.0,2.0.0,1.0.0'
+        $rows = & "$root/ai-update.ps1" -ConfigPath $config -Sequential -WhatIf -PassThru
+        $LASTEXITCODE | Should -Be 0
+        $rows.Status -join ',' | Should -Be 'Skipped,Skipped,Skipped,Skipped'
+        foreach ($dir in $ssh,$wsl) {
+            (Get-Content -LiteralPath "$dir/requests") -join ',' |
+                Should -Be 'connect,claude version,codex version,connect,claude version,codex version'
+        }
+    }
+
+    It 'handles the SSH fixture case <mode>' -ForEach @(
+        @{ mode='denied'; status='Failed'; code=1; calls='connect,codex version' }
+        @{ mode='retry'; status='Updated'; code=0; calls='connect,codex version,connect,codex version,codex update,codex version' }
+        @{ mode='drop'; status='Updated'; code=0; calls='connect,codex version,codex update,connect,codex version' }
+        @{ mode='slow'; status='Unverified'; code=1; calls='connect,codex version,codex update,connect,codex version' }
+        @{ mode='mismatch'; status='Unverified'; code=1; calls='connect,codex version,codex update,codex version' }
+        @{ mode='bad'; status='Failed'; code=1; calls='connect,codex version' }
+    ) {
+        Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value $mode
+        $row = & "$root/ai-update.ps1" -ConfigPath $config -Target R -Tool codex -TimeoutSeconds 2 -PassThru
+        $LASTEXITCODE | Should -Be $code
+        $row.Status | Should -Be $status
+        (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be $calls
+    }
+
+    It 'checks a missing Codex install once on WSL after a lost reply' {
+        Set-Content -LiteralPath "$wsl/mode" -NoNewline -Value install
+        $row = & "$root/Setup-AiCli.ps1" -ConfigPath $config -Target Linux -PassThru
+        $LASTEXITCODE | Should -Be 0
+        $row.Status | Should -Be 'Installed'
+        $row.Version | Should -Be '1.1.0'
+        (Get-Content -LiteralPath "$wsl/requests") -join ',' |
+            Should -Be 'connect,codex version,codex install,connect,codex version'
+    }
+}
+
 Describe 'Client execution' {
     BeforeEach {
         $testRoot = Join-Path $TestDrive "native clients $([guid]::NewGuid())"
@@ -68,6 +139,31 @@ Describe 'Client execution' {
         if (!$IsWindows) {
             $env:PATH = $previousPath
             $env:HOME = $previousHome
+        }
+    }
+
+    It 'reads a native version after carriage return progress' -Skip:(!$IsWindows) {
+        New-TestClient codex
+        Set-Content "$bin/codex.progress" 'progress'
+        $rows = @(& $worker -Site $site -Tool codex)
+        $rows[-1].Version | Should -Be '1.2.3-beta.1+build'
+    }
+
+    It 'rejects a second Windows writer while allowing a reader' -Skip:(!$IsWindows) {
+        New-TestClient codex
+        $name = 'Local\Vtilities.ClientUpdate.' + [StringComparer]::OrdinalIgnoreCase.GetHashCode($bin)
+        $mutex = [Threading.Mutex]::new($true, $name)
+        try {
+            $job = Start-ThreadJob {
+                & $using:worker -Site $using:site -Tool codex -Action Update
+                & $using:worker -Site $using:site -Tool codex -Action Version
+            }
+            $rows = @(Receive-Job -Job $job -Wait -AutoRemoveJob)
+            $rows.Status -join ',' | Should -Be 'Failed,Checking,OK'
+            "$bin/codex.calls" | Should -Not -Exist
+        } finally {
+            $mutex.ReleaseMutex()
+            $mutex.Dispose()
         }
     }
 
