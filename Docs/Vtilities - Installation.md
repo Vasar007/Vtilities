@@ -51,7 +51,8 @@ FFmpeg must support the selected encoder. Use `-EnableLogging $true` for file an
 - `Convert-VideoFolder` reads one folder and copies audio. It writes `Converted/Resized <name>` under the input folder.
   A relative `-OutputFolderPath` starts at the current PowerShell location.
   Use even dimensions. Without `-Resolution` the command needs a Windows display.
-  It skips existing files and reports failures after the remaining files finish. Correct the inputs and run it again.
+  It skips hidden files and existing outputs. It reports unreadable files and encoder errors after the other files finish.
+  Correct the inputs and run it again.
 
 ## Add targets
 

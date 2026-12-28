@@ -198,9 +198,10 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
 
     It 'rejects a copy that loses an empty audio stream' {
         $source = Join-Path $TestDrive 'empty-track.mkv'
-        & ffmpeg -nostdin -loglevel error -i $clip -f lavfi -i 'sine=duration=1' -af 'aselect=0' -c:v copy -c:a aac $source
+        & ffmpeg -nostdin -loglevel error -i $clip -f lavfi -i 'sine=duration=1' -af 'atrim=end=0' -c:v copy -c:a aac $source
         if ($LASTEXITCODE) { throw 'Cannot create the empty track.' }
-        & ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 $source | Should -BeExactly 'aac'
+        & ffprobe -v error -count_packets -select_streams a -show_entries stream=codec_name,nb_read_packets -of csv=p=0 $source |
+            Should -BeExactly 'aac,N/A'
         { Compress-Video $source 'lost.mp4' -UseCpu -UseH264 } | Should -Throw '*ffmpeg failed*'
         Test-Path -LiteralPath "$TestDrive/lost.mp4" | Should -BeFalse
     }
@@ -258,6 +259,18 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
         Test-Path -LiteralPath "$folder/.mp4" -PathType Leaf | Should -BeTrue
     }
 
+    It 'skips hidden files and does not descend into subfolders' {
+        $batch = Join-Path $TestDrive 'visible'
+        Initialize-Directory $false "$batch/nested"
+        Copy-Item -LiteralPath $clip -Destination "$batch/clip.mp4"
+        Set-Content -LiteralPath "$batch/nested/bad.mp4" -Value 'not a video'
+        $hidden = Join-Path $batch '.hidden.mp4'
+        Set-Content -LiteralPath $hidden -Value 'not a video'
+        if ($IsWindows) { [IO.File]::SetAttributes($hidden, [IO.FileAttributes]::Hidden) }
+        Convert-VideoFolder $batch -Resolution 64:48 -UseCpu -UseH264
+        (Get-ChildItem -LiteralPath "$batch/Converted" -File -Force).Name | Should -BeExactly 'Resized clip.mp4'
+    }
+
     It 'reports an invalid UTF-8 name after processing the other files' -Skip:(!$IsLinux) {
         $batch = Join-Path $TestDrive 'invalid'
         Initialize-Directory $false $batch
@@ -266,7 +279,7 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
         & python -c "$fixture; open(path, 'xb').close()" $batch
         if ($LASTEXITCODE) { throw 'Cannot create the invalid name.' }
         try {
-            { Convert-VideoFolder $batch -Resolution 64:48 -UseCpu -UseH264 } | Should -Throw '*bad*.mp4:*'
+            { Convert-VideoFolder $batch -Resolution 64:48 -UseCpu -UseH264 } | Should -Throw '*bad*.mp4: Cannot read*'
             Test-Path -LiteralPath "$batch/Converted/Resized good.mp4" | Should -BeTrue
             (Get-ChildItem -LiteralPath "$batch/Converted" -File).Count | Should -Be 1
         } finally {

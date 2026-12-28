@@ -130,7 +130,10 @@ function Convert-VideoFolder {
     }
 
     $extensions = Get-ValidVideoFileExtension
-    $files = @(Get-ChildItem -LiteralPath $source -File | Where-Object Extension -In $extensions)
+    # Get-ChildItem can omit unreadable names on Linux. Keep them for the failure report.
+    $files = @([IO.DirectoryInfo]::new($source).EnumerateFiles() | Where-Object {
+        $_.Extension -in $extensions -and (!$_.Exists -or !($_.Attributes -band [IO.FileAttributes]::Hidden))
+    } | Sort-Object Name)
     if (!$files.Count) { Write-Warning "No video files in $source."; return }
     $encoder = Get-FfmpegVideoEncoder $EnableLogging $UseH264 $UseCpu
     $format = if ($UseCpu -or $UseH264) { 'yuv420p' } else { 'p010le' }
@@ -153,6 +156,10 @@ function Convert-VideoFolder {
     try {
         for ($i = 0; $i -lt $files.Count; $i++) {
             $file = $files[$i]
+            if (!$file.Exists) {
+                $failures.Add("$($file.Name): Cannot read the input file. Check its name and permissions.")
+                continue
+            }
             $destination = Join-Path $target "Resized $($file.Name)"
             if (Test-Path -LiteralPath $destination -PathType Leaf) {
                 Write-Warning "Skipped existing output: $destination."
