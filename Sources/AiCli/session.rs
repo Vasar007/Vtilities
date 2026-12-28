@@ -167,6 +167,7 @@ fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, tx: SyncSender<Line
 pub struct Session {
     child: Box<dyn ChildWrapper>,
     lines: Receiver<Line>,
+    native_exited: bool,
 }
 
 impl Session {
@@ -197,8 +198,10 @@ impl Session {
             use windows::Win32::System::Threading::CREATE_NO_WINDOW;
             group
                 .wrap(CreationFlags(CREATE_NO_WINDOW.0))
-                .wrap(JobObject)
-                .wrap(KillOnDrop);
+                .wrap(JobObject);
+            if !site.native() {
+                group.wrap(KillOnDrop);
+            }
         }
         let mut child = group.spawn()?;
         let (tx, lines) = mpsc::sync_channel(64);
@@ -209,7 +212,11 @@ impl Session {
             !site.native(),
         );
         read_pipe(child.stderr().take().unwrap(), true, tx, false);
-        Ok(Some(Self { child, lines }))
+        Ok(Some(Self {
+            child,
+            lines,
+            native_exited: false,
+        }))
     }
 
     pub fn execute(
@@ -254,6 +261,8 @@ impl Session {
             if !data.trim().is_empty() {
                 if !site.native() && stderr {
                     reason.clone_from(&data);
+                    // Bash sends both client streams in L: records. SSH and WSL own stderr.
+                    continue;
                 }
                 emit(&data);
             }
@@ -262,7 +271,9 @@ impl Session {
             return Err(io::Error::other(reason));
         }
         loop {
-            if let Some(exit) = self.child.try_wait()? {
+            // Both pipes are closed. A detached helper can outlive the native client.
+            if let Some(exit) = self.child.inner_mut().try_wait()? {
+                self.native_exited = true;
                 return Ok(exit.code().unwrap_or(-1));
             }
             if Instant::now() >= deadline {
@@ -275,6 +286,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.native_exited {
+            return;
+        }
         self.child.stdin().take();
         let limit = Instant::now() + Duration::from_millis(500);
         while Instant::now() < limit {

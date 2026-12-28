@@ -94,8 +94,15 @@ impl Operation<'_> {
                 .map_err(RequestError::Launch)?
             {
                 Some(session) => session,
+                None if command != "version" => {
+                    return Err(RequestError::Launch(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "The client is missing.",
+                    )));
+                }
                 None => {
                     self.output.push("MISSING");
+                    self.output.read_version(self.client, "MISSING");
                     return Ok(0);
                 }
             },
@@ -103,8 +110,9 @@ impl Operation<'_> {
         let code = session
             .execute(self.site, self.client, command, |line| {
                 self.output.push(line);
-                if command != "version"
-                    && let Some(version) = Output::candidate(self.client, line)
+                if command == "version" {
+                    self.output.read_version(self.client, line);
+                } else if let Some(version) = Output::candidate(self.client, line)
                     && self.candidate != version
                 {
                     self.candidate = version;
@@ -122,7 +130,7 @@ impl Operation<'_> {
         let mut retries = 0;
         loop {
             match self.request("version", "Checking") {
-                Ok(0) => return self.output.version(self.client),
+                Ok(0) => return self.output.version(),
                 Ok(code) => return Err(self.output.failure("version", code)),
                 Err(RequestError::Launch(error)) => return Err(error.to_string()),
                 Err(RequestError::Interrupted(error)) => {

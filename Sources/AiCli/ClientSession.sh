@@ -51,6 +51,23 @@ run_client() {
     esac
 }
 
+forward_output() {
+    local LC_ALL=C line tail=''
+    while true; do
+        # Count bytes. A short read ends at LF or EOF, a full read may split a CR progress line.
+        if ! IFS= read -r -n "$((MAX_LINE_BYTES + 1 - ${#tail}))" line && [[ -z $line && -z $tail ]]; then
+            return
+        fi
+        line=$tail$line
+        tail=''
+        if (( ${#line} > MAX_LINE_BYTES )) && [[ $line == *$'\r'* ]]; then
+            tail=${line##*$'\r'}
+            line=${line%$'\r'*}
+        fi
+        printf 'L:%s\n' "${line//$'\r'/$'\nL:'}" || return
+    done
+}
+
 # Keep the lock across both clients. A reconnect can still read versions.
 exec 9<"$HOME" || exit 1
 locked=false
@@ -62,10 +79,6 @@ while read -r client op; do
         fi
         locked=true
     fi
-    run_client "$op" "${2:-$HOME/.local/bin}" "${3:-}" </dev/null 2>&1 |
-        # Forward an oversized record before an unterminated line can fill memory.
-        while LC_ALL=C IFS= read -r -n "$((MAX_LINE_BYTES + 1))" line || [[ -n $line ]]; do
-            printf 'L:%s\n' "${line//$'\r'/ }"
-        done
+    run_client "$op" "${2:-$HOME/.local/bin}" "${3:-}" </dev/null 2>&1 | forward_output
     printf 'E:%s\n' "${PIPESTATUS[0]}"
 done

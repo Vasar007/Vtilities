@@ -44,6 +44,18 @@ fn main() -> io::Result<()> {
         let request = line?;
         writeln!(log, "{request}")?;
         match request.as_str() {
+            "codex version" if mode == "transport-missing" => {
+                eprintln!("MISSING");
+                std::thread::sleep(Duration::from_millis(100));
+                println!("L:invalid version");
+            }
+            "codex version" if mode == "noisy" => {
+                let version = if changed.exists() { "1.1.0" } else { "1.0.0" };
+                println!("L:codex-cli {version}");
+                for _ in 0..35 {
+                    println!("L:Warning message");
+                }
+            }
             "codex version" if mode == "long-error" => {
                 eprintln!("{} Permission denied", "x".repeat(4096));
                 return Ok(());

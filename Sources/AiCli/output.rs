@@ -33,42 +33,54 @@ pub fn diagnostic(line: &str) -> String {
 }
 
 #[derive(Default)]
-pub struct Output(Vec<String>);
+pub struct Output {
+    lines: Vec<String>,
+    version: Option<String>,
+    missing: bool,
+}
 
 impl Output {
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.lines.clear();
+        self.version = None;
+        self.missing = false;
     }
 
     pub fn push(&mut self, line: &str) {
-        if self.0.len() == 32 {
-            self.0.remove(0);
+        if self.lines.len() == 32 {
+            self.lines.remove(0);
         }
-        self.0.push(line.to_owned());
+        self.lines.push(line.to_owned());
     }
 
     pub fn detail(&self) -> String {
-        self.0
+        self.lines
             .iter()
             .map(|line| diagnostic(line))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    pub fn version(&self, client: Client) -> Result<String, String> {
+    pub fn read_version(&mut self, client: Client, line: &str) {
+        self.missing |= line.eq_ignore_ascii_case("MISSING");
+        if self.version.is_some() {
+            return;
+        }
         let pattern = match client {
             Client::Claude => &CLAUDE,
             Client::Codex => &CODEX,
         };
-        for line in &self.0 {
-            if let Some(found) = pattern.captures(line.trim()) {
-                return Ok(found[1].to_owned());
-            }
+        self.version = pattern
+            .captures(line.trim())
+            .map(|found| found[1].to_owned());
+    }
+
+    pub fn version(&self) -> Result<String, String> {
+        match &self.version {
+            Some(version) => Ok(version.clone()),
+            None if self.missing => Ok(String::new()),
+            None => Err("The client did not report a valid version.".into()),
         }
-        if self.0.iter().any(|s| s.eq_ignore_ascii_case("MISSING")) {
-            return Ok(String::new());
-        }
-        Err("The client did not report a valid version.".into())
     }
 
     pub fn candidate(client: Client, line: &str) -> Option<String> {
@@ -76,14 +88,18 @@ impl Output {
             Client::Claude => &CLAUDE_UPDATE,
             Client::Codex => &CODEX_UPDATE,
         };
-        pattern
-            .captures(line.trim())
-            .map(|found| found[1].to_owned())
+        let line = line.trim();
+        let hint = if client == Client::Claude {
+            line.trim_end_matches('.')
+        } else {
+            line
+        };
+        pattern.captures(hint).map(|found| found[1].to_owned())
     }
 
     pub fn failure(&self, command: &str, code: i32) -> String {
         let mut reason = format!("The {command} command exited with code {code}.");
-        if let Some(last) = self.0.last().filter(|s| !PRIVATE.is_match(s)) {
+        if let Some(last) = self.lines.last().filter(|s| !PRIVATE.is_match(s)) {
             reason.push(' ');
             reason.extend(last.trim().chars().take(140));
         }

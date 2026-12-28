@@ -26,7 +26,7 @@ if (!(Test-Path -LiteralPath $worker -PathType Leaf)) {
     Write-WorkerFailure 'Missing AI client worker. Run ./Build-AiCli.ps1 from the repository root.'
     return
 }
-if ($Site.User -and $Site.User -isnot [string]) {
+if ($null -ne $Site.User -and $Site.User -isnot [string]) {
     Write-WorkerFailure 'Invalid user name.'
     return
 }

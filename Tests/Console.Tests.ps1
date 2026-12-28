@@ -58,6 +58,16 @@ Describe 'Command routing' {
 param($Site,$Tool,$Action,$InstallMissingCodex,$TimeoutSeconds)
 if ($Site.Name -eq 'Broken') { throw 'No session' }
 foreach ($client in $Tool) {
+    if ($client -eq 'codex' -and $Site.Name -in 'ReadCrash','WriteCrash') {
+        $stages = if ($Site.Name -eq 'WriteCrash') { 'Updating','Verifying','Retrying' } else { 'Checking','Retrying' }
+        foreach ($stage in $stages) {
+            [pscustomobject]@{
+                Target=$Site.Name; Tool=$client; Before='1.0.0'; Version='1.1.0'; Status=$stage
+                Message=''; Detail=''
+            }
+        }
+        throw 'Lost worker'
+    }
     $status = if ($Action -eq 'Version') { 'OK' } else { 'Updated' }
     if ($Site.Name -eq 'Empty') { $status = 'Missing' }
     [pscustomobject]@{
@@ -76,6 +86,17 @@ foreach ($client in $Tool) {
         $LASTEXITCODE | Should -Be 1
         $result.Count | Should -Be 4
         $result.Status -join ',' | Should -Be 'OK,OK,Failed,Failed'
+    }
+
+    It 'keeps completed results and clears the candidate after a worker crash' {
+        '[{"Name":"ReadCrash","Kind":"Local"},{"Name":"WriteCrash","Kind":"SSH","Host":"test.invalid"}]' |
+            Set-Content -LiteralPath $config
+        $result = & "$folder/ai-update.ps1" -ConfigPath $config -PassThru
+        $LASTEXITCODE | Should -Be 1
+        $result.Status -join ',' | Should -Be 'Updated,Failed,Updated,Unverified'
+        $result[1].Version | Should -BeNullOrEmpty
+        $result[3].Version | Should -BeNullOrEmpty
+        $result[3].Message | Should -Not -Match 'System.Management.Automation'
     }
 
     It 'keeps previews read-only even with the missing client switch' {
@@ -113,7 +134,9 @@ foreach ($client in $Tool) {
         { Get-ClientTarget $config } | Should -Throw '*Duplicate destination*'
         '[{"Name":"A","Kind":"SSH","Host":"-V"}]' | Set-Content $config
         { Get-ClientTarget $config } | Should -Throw '*host alias*'
-        '[{"Name":"A","Kind":"SSH","Host":"demo","User":["tester"]}]' | Set-Content $config
-        { Get-ClientTarget $config } | Should -Throw '*user name*'
+        foreach ($userValue in '["tester"]','[]','[""]','[null]','false','0') {
+            ('[{"Name":"A","Kind":"SSH","Host":"demo","User":' + $userValue + '}]') | Set-Content $config
+            { Get-ClientTarget $config } | Should -Throw '*user name*'
+        }
     }
 }

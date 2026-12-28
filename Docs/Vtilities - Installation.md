@@ -51,7 +51,7 @@ The video folder command skips existing output files. It reports errors after it
    If necessary, create the parent folder.
 2. Keep only the machines you use. Each name must be unique. Use one entry per destination.
 3. For SSH, set `Host` to an alias in your SSH configuration. Set `User` to the expected remote account.
-   The default is `agent`. Set up the host key and login before the first run.
+   The default is `agent`. Use a string for the account name. Set up the host key and login before the first run.
 4. For WSL on Windows, use the default distribution and a regular account.
 5. Run `./ai-version.ps1`. Resolve any missing clients or login errors before an update.
 

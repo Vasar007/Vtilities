@@ -65,13 +65,16 @@ try {
                 $options = $using:request
                 & $using:worker @options
             }
-            $active[$job.Id] = @{Job=$job; Request=$request}
+            $active[$job.Id] = @{Job=$job; Request=$request; Writes=@{}}
         }
         foreach ($id in @($active.Keys)) {
             $item = $active[$id]
             $job = $item.Job
             $finished = $job.State -in 'Completed','Stopped','Failed'
             foreach ($eventRow in @(Receive-Job -Job $job -ErrorAction SilentlyContinue)) {
+                if ($eventRow.Status -in 'Updating','Installing','Verifying') {
+                    $item.Writes[$eventRow.Tool] = $true
+                }
                 if ($item.Request.Action -ne $Action) {
                     $canInstall = $eventRow.Tool -eq 'codex' -and ($InstallMissingCodex -or $Action -eq 'Install') -and
                         !($IsWindows -and $item.Request.Site.Kind -eq 'Local')
@@ -86,8 +89,9 @@ try {
                 foreach ($client in $clients) {
                     $row = $rows["$($item.Request.Site.Name)/$client"]
                     if ($row.Status -notin $done) {
-                        $row.Status = 'Failed'
-                        $row.Message = "The worker stopped. $($job.JobStateInfo.Reason) $($job.Error)"
+                        $row.Version = ''
+                        $row.Status = if ($item.Writes[$client]) { 'Unverified' } else { 'Failed' }
+                        $row.Message = "The worker stopped. $($job.JobStateInfo.Reason.Message)".Trim()
                         $dirty = $true
                     }
                 }

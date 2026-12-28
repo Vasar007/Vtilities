@@ -7,6 +7,9 @@ BeforeAll {
             Set-Content -LiteralPath "$bin/$Name.ps1" -Value @'
 $name = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
 $state = "$PSScriptRoot/$name.state"
+if (Test-Path "$PSScriptRoot/$name.disappear") {
+    Rename-Item -LiteralPath $PSCommandPath -NewName 'offline.ps1'
+}
 if (Test-Path "$PSScriptRoot/$name.broken") {
     Set-Content -LiteralPath "$PSScriptRoot/$name.exe" -Value 'Invalid executable'
 }
@@ -19,6 +22,17 @@ $version = if (Test-Path $state) { Get-Content $state } else { '1.0.0' }
 if ($args[0] -eq 'update') {
     if ($env:OS -ne 'Windows_NT') { exit 91 }
     Add-Content "$PSScriptRoot/$name.calls" 'update'
+    if (Test-Path "$PSScriptRoot/$name.background") {
+        $child = Start-Process -FilePath "$PSHOME/pwsh.exe" -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoProfile','-NonInteractive','-Command','Start-Sleep 30'
+        )
+        Set-Content "$PSScriptRoot/$name.pid" $child.Id
+    }
+    if (Test-Path "$PSScriptRoot/$name.beta") {
+        'Updating to 1.0.1-beta.1...'
+        Set-Content $state '1.0.1-beta.1'
+        exit 0
+    }
     if (Test-Path "$PSScriptRoot/$name.fail") {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         [Console]::Error.WriteLine("`e[31mDownload$([char]127)$([char]132) failed.`e[0m")
@@ -45,6 +59,17 @@ if [[ -f $0.slow ]]; then sleep 30; fi
 if [[ -f $0.state ]]; then read -r version <"$0.state"; fi
 if [[ $1 == update ]]; then
     echo update >>"$0.calls"
+    if [[ -f $0.progress ]]; then
+        for ((i = 0; i < 1000; i++)); do printf '%79s\r' "Progress $i"; done
+        printf 'Checking...\rE:0\rResolved version: 1.2.0\n'
+        echo 1.1.0 >"$0.state"
+        exit 0
+    fi
+    if [[ -f $0.suffix ]]; then
+        printf '\r%65536s-beta.1\n' 'Resolved version: 1.2.0'
+        echo 1.2.0 >"$0.state"
+        exit 0
+    fi
     if [[ -f $0.oversize ]]; then
         printf '%131072s' x
         sleep 30
@@ -108,6 +133,7 @@ Describe 'Client commands with Windows transport fixtures' -Skip:(!$IsWindows) {
     }
 
     It 'handles the SSH fixture case <mode>' -ForEach @(
+        @{ mode='noisy'; status='Updated'; code=0; calls='connect,codex version,codex update,codex version' }
         @{ mode='long-error'; status='Failed'; code=1; calls='connect,codex version' }
         @{ mode='oversize'; status='Failed'; code=1; calls='connect,codex version' }
         @{ mode='oversize-write'; status='Unverified'; code=1; calls='connect,codex version,codex update,connect,codex version' }
@@ -127,6 +153,14 @@ Describe 'Client commands with Windows transport fixtures' -Skip:(!$IsWindows) {
         if ($mode -eq 'oversize') { $row.Message | Should -Match 'too long' }
         if ($mode -eq 'prerelease') { $row.Message | Should -Match '1\.2\.0-beta\.1' }
         (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be $calls
+    }
+
+    It 'does not treat an SSH diagnostic as permission to install Codex' {
+        Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value transport-missing
+        $row = & "$root/Setup-AiCli.ps1" -ConfigPath $config -Target R -PassThru
+        $LASTEXITCODE | Should -Be 1
+        $row.Status | Should -Be 'Failed'
+        (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be 'connect,codex version'
     }
 
     It 'checks a missing Codex install once on WSL after a lost reply' {
@@ -159,6 +193,56 @@ Describe 'Client execution' {
             $env:PATH = $previousPath
             $env:HOME = $previousHome
         }
+    }
+
+    It 'uses the native exit code even if a background process outlives the client' -Skip:(!$IsWindows) {
+        New-TestClient codex
+        Set-Content "$bin/codex.background" 'background'
+        Set-Content "$bin/codex.fail" 'fail'
+        try {
+            $rows = @(& $worker -Site $site -Tool codex -Action Update -TimeoutSeconds 4)
+            $rows[-1].Status | Should -Be Failed
+            $rows[-1].Message | Should -Match 'code 7'
+            Get-Process -Id (Get-Content "$bin/codex.pid") | Should -Not -BeNullOrEmpty
+        } finally {
+            if (Test-Path "$bin/codex.pid") {
+                Stop-Process -Id (Get-Content "$bin/codex.pid") -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    It 'excludes the trailing ellipsis from a Claude prerelease hint' -Skip:(!$IsWindows) {
+        New-TestClient claude
+        Set-Content "$bin/claude.beta" 'beta'
+        $rows = @(& $worker -Site $site -Tool claude -Action Update)
+        $rows[-1].Status | Should -Be Updated
+        $rows[-1].Version | Should -Be '1.0.1-beta.1'
+    }
+
+    It 'rejects an oversized version hint even across a Bash read boundary' -Skip:$IsWindows {
+        New-TestClient codex
+        Set-Content "$bin/codex.suffix" 'suffix'
+        $rows = @(& $worker -Site $site -Tool codex -Action Update)
+        $rows[-1].Status | Should -Be 'Unverified'
+        $rows[-1].Message | Should -Match 'too long'
+        @(Get-Content "$bin/codex.calls").Count | Should -Be 1
+    }
+
+    It 'fails if the executable disappears after the version check' -Skip:(!$IsWindows) {
+        New-TestClient codex
+        Set-Content "$bin/codex.disappear" 'disappear'
+        $rows = @(& $worker -Site $site -Tool codex -Action Update)
+        $rows.Status -join ',' | Should -Be 'Checking,Updating,Failed'
+        "$bin/codex.calls" | Should -Not -Exist
+    }
+
+    It 'keeps a version hint after Bash progress and treats embedded status text as data' -Skip:$IsWindows {
+        New-TestClient codex
+        Set-Content "$bin/codex.progress" 'progress'
+        $rows = @(& $worker -Site $site -Tool codex -Action Update)
+        $rows[-1].Status | Should -Be 'Unverified'
+        $rows[-1].Message | Should -Be 'Expected 1.2.0. Found 1.1.0.'
+        @(Get-Content "$bin/codex.calls").Count | Should -Be 1
     }
 
     It 'reports a failed launch before a native update starts' -Skip:(!$IsWindows) {

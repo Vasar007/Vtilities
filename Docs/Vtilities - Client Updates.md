@@ -38,14 +38,21 @@ Each job starts the [Rust worker](Vtilities%20-%20Installation.md#build-the-clie
 The worker owns the client processes and their timeouts. It sends each result to PowerShell as a line of JSON.
 The default limit is four concurrent jobs. Set `-ThrottleLimit` to change it or use `-Sequential`.
 Each job runs one client at a time. In a normal run, both clients share one SSH or WSL session per target.
+The worker keeps the reported version even if later warnings fill the diagnostic log.
+Only client output can supply a version or signal a missing client. SSH and WSL diagnostics cannot trigger an installation.
+The worker reads version hints on separate progress lines, including lines that end with a carriage return.
 `-TimeoutSeconds` limits each client operation. The default is 600 seconds.
 Windows uses a local mutex to block a second writer. The Bash session holds a file lock across both clients.
+On Windows, the worker uses the native client exit code after both output streams close.
+A detached background process can continue after the client exits.
 If the reply to an update or installation is lost, the worker only reads the version again.
 It reports `Unverified` if it cannot confirm the change. It never repeats the write.
 The worker rejects a text line over 64 KiB to bound memory use.
 For Bash sessions, this limit applies to the forwarded text. Bash drops NUL bytes before it sends the line.
 During an update, a line over the limit triggers a version check and an `Unverified` result.
 If you stop an installer, read the installed version before you try again.
+If the worker stops during a write or its final check, the result is `Unverified`.
+The `Version` field stays empty until the worker checks the installed version.
 
 ## Read the table
 
