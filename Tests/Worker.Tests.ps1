@@ -1,51 +1,74 @@
 BeforeAll {
     & "$PSScriptRoot/../Build-AiCli.ps1"
-    $script:worker = Join-Path $PSScriptRoot '../Sources/AiCli/Worker.ps1'
+    $script:cli = Join-Path $PSScriptRoot '../.local/AiCli/release/vtilities-ai'
+    if ($IsWindows) { $script:cli += '.exe' }
+    if (!(Test-Path -LiteralPath $cli -PathType Leaf)) { throw "Missing CLI: $cli" }
+
+    function Start-TestCli {
+        param([string[]]$Arguments)
+
+        $info = [Diagnostics.ProcessStartInfo]::new($cli)
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.WorkingDirectory = $testRoot
+        $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = $info.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+        $info.Environment.Clear()
+        $info.Environment['HOME'] = $testRoot
+        $info.Environment['PATH'] = $testRoot
+        if ($IsWindows) {
+            $info.Environment['USERPROFILE'] = $testRoot
+            $info.Environment['LOCALAPPDATA'] = $testRoot
+            $info.Environment['SystemRoot'] = $testRoot
+        } else {
+            $info.Environment['PATH'] = "$($testRoot):/usr/bin:/bin"
+        }
+        foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+        $process = [Diagnostics.Process]::Start($info)
+        $process.StandardInput.Close()
+        [pscustomobject]@{
+            Process = $process
+            Out = $process.StandardOutput.ReadToEndAsync()
+            Err = $process.StandardError.ReadToEndAsync()
+        }
+    }
+
+    function Receive-TestCli {
+        param($Run, [int]$ExitCode = 0)
+        $process = $Run.Process
+        try {
+            if (!$process.WaitForExit(30000)) {
+                $process.Kill($true)
+                $process.WaitForExit()
+                throw 'CLI did not exit within 30 seconds.'
+            }
+            if (!$Run.Out.Wait(5000) -or !$Run.Err.Wait(5000)) {
+                throw 'A descendant kept the CLI output pipes open after the command exited.'
+            }
+            $output = $Run.Out.GetAwaiter().GetResult()
+            $diagnostics = $Run.Err.GetAwaiter().GetResult()
+            if ($process.ExitCode -ne $ExitCode) {
+                throw "Expected exit $ExitCode, got $($process.ExitCode). $diagnostics $output"
+            }
+            return $output
+        } finally {
+            $process.Dispose()
+        }
+    }
+
+    function Invoke-TestCli {
+        param([string[]]$Arguments, [int]$ExitCode = 0)
+        $output = Receive-TestCli (Start-TestCli ($Arguments + '--json')) $ExitCode
+        $output.TrimStart() | Should -Match '^\['
+        $output | ConvertFrom-Json
+    }
+
     function New-TestClient {
         param([string]$Name)
         if ($IsWindows) {
-            Set-Content -LiteralPath "$bin/$Name.ps1" -Value @'
-$name = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
-$state = "$PSScriptRoot/$name.state"
-if (Test-Path "$PSScriptRoot/$name.disappear") {
-    Rename-Item -LiteralPath $PSCommandPath -NewName 'offline.ps1'
-}
-if (Test-Path "$PSScriptRoot/$name.broken") {
-    Set-Content -LiteralPath "$PSScriptRoot/$name.exe" -Value 'Invalid executable'
-}
-if (Test-Path "$PSScriptRoot/$name.progress") {
-    [Console]::Write("Checking...`rcodex-cli 1.2.3-beta.1+build`r")
-    exit 0
-}
-if (Test-Path "$PSScriptRoot/$name.slow") { Start-Sleep 30 }
-$version = if (Test-Path $state) { Get-Content $state } else { '1.0.0' }
-if ($args[0] -eq 'update') {
-    if ($env:OS -ne 'Windows_NT') { exit 91 }
-    Add-Content "$PSScriptRoot/$name.calls" 'update'
-    if (Test-Path "$PSScriptRoot/$name.background") {
-        $child = Start-Process -FilePath "$PSHOME/pwsh.exe" -WindowStyle Hidden -PassThru -ArgumentList @(
-            '-NoProfile','-NonInteractive','-Command','Start-Sleep 30'
-        )
-        Set-Content "$PSScriptRoot/$name.pid" $child.Id
-    }
-    if (Test-Path "$PSScriptRoot/$name.beta") {
-        'Updating to 1.0.1-beta.1...'
-        Set-Content $state '1.0.1-beta.1'
-        exit 0
-    }
-    if (Test-Path "$PSScriptRoot/$name.fail") {
-        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        [Console]::Error.WriteLine("`e[31mDownload$([char]127)$([char]132) failed.`e[0m")
-        exit 7
-    }
-    'Connecting to 10.0.0.1'
-    if ($name -eq 'codex') { '==> Updating Codex CLI from 1.0.0 to 1.0.1' }
-    if ($name -eq 'codex') { [Console]::Error.WriteLine('==> Resolved version: 1.0.1') }
-    else { 'Updating from 1.0.0 to 1.0.1' }
-    Set-Content $state '1.0.1'
-} elseif ($name -eq 'codex') { "codex-cli $version" }
-else { "$version (Claude Code)" }
-'@
+            $dir = if ($Name -eq 'codex') { "$testRoot/Programs/OpenAI/Codex/bin" } else { $bin }
+            $null = New-Item -ItemType Directory -Force -Path $dir
+            Copy-Item -LiteralPath $fixture -Destination "$dir/$Name.exe"
         } else {
             $file = "$bin/$Name"
             $script = @'
@@ -92,121 +115,165 @@ else echo "$version (Claude Code)"; fi
     }
 }
 
-Describe 'Client commands with Windows transport fixtures' -Skip:(!$IsWindows) {
+Describe 'Standalone client commands' {
     BeforeAll {
-        $script:root = Split-Path $PSScriptRoot
-        $script:fixture = Join-Path $TestDrive 'transport.exe'
-        rustc --edition 2024 "$PSScriptRoot/ClientTransport.rs" -o $fixture
-        if ($LASTEXITCODE) { throw 'Could not compile the transport fixture.' }
-    }
-
-    BeforeEach {
-        $script:systemRoot = $env:SystemRoot
-        $script:fakeRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString())
-        $script:ssh = "$fakeRoot/System32/OpenSSH"
-        $script:wsl = "$fakeRoot/System32"
-        $null = New-Item -ItemType Directory -Path $ssh -Force
-        Copy-Item -LiteralPath $fixture -Destination "$ssh/ssh.exe"
-        Copy-Item -LiteralPath $fixture -Destination "$wsl/wsl.exe"
-        $script:config = "$fakeRoot/targets.json"
-        '[{"Name":"Remote","Kind":"SSH","Host":"fixture.invalid","Aliases":["R"]},{"Name":"Linux","Kind":"WSL","User":"tester"}]' |
-            Set-Content -LiteralPath $config
-        $env:SystemRoot = $fakeRoot
-    }
-
-    AfterEach { $env:SystemRoot = $systemRoot }
-
-    It 'reads both targets in configuration order and keeps previews read-only' {
-        Set-Content -LiteralPath "$ssh/mode","$wsl/mode" -NoNewline -Value parallel
-        $rows = & "$root/ai-version.ps1" -ConfigPath $config -Target Linux,R,Remote -ThrottleLimit 2 -PassThru
-        $LASTEXITCODE | Should -Be 0
-        $rows.Target -join ',' | Should -Be 'Remote,Remote,Linux,Linux'
-        $rows.Version -join ',' | Should -Be '2.0.0,1.0.0,2.0.0,1.0.0'
-        Set-Content -LiteralPath "$ssh/mode","$wsl/mode" -NoNewline -Value sequential
-        $rows = & "$root/ai-update.ps1" -ConfigPath $config -Sequential -WhatIf -PassThru
-        $LASTEXITCODE | Should -Be 0
-        $rows.Status -join ',' | Should -Be 'Skipped,Skipped,Skipped,Skipped'
-        foreach ($dir in $ssh,$wsl) {
-            (Get-Content -LiteralPath "$dir/requests") -join ',' |
-                Should -Be 'connect,claude version,codex version,connect,claude version,codex version'
+        if ($IsWindows) {
+            $script:fixture = Join-Path $TestDrive 'transport.exe'
+            rustc --edition 2024 -C target-feature=+crt-static "$PSScriptRoot/ClientTransport.rs" -o $fixture
+            if ($LASTEXITCODE) { throw 'Could not compile the fixture.' }
         }
     }
 
-    It 'handles the SSH fixture case <mode>' -ForEach @(
-        @{ mode='noisy'; status='Updated'; code=0; calls='connect,codex version,codex update,codex version' }
-        @{ mode='long-error'; status='Failed'; code=1; calls='connect,codex version' }
-        @{ mode='oversize'; status='Failed'; code=1; calls='connect,codex version' }
-        @{ mode='oversize-write'; status='Unverified'; code=1; calls='connect,codex version,codex update,connect,codex version' }
-        @{ mode='prerelease'; status='Unverified'; code=1; calls='connect,codex version,codex update,codex version' }
-        @{ mode='denied'; status='Failed'; code=1; calls='connect,codex version' }
-        @{ mode='retry'; status='Updated'; code=0; calls='connect,codex version,connect,codex version,codex update,codex version' }
-        @{ mode='drop'; status='Updated'; code=0; calls='connect,codex version,codex update,connect,codex version' }
-        @{ mode='slow'; status='Unverified'; code=1; calls='connect,codex version,codex update,connect,codex version' }
-        @{ mode='mismatch'; status='Unverified'; code=1; calls='connect,codex version,codex update,codex version' }
-        @{ mode='bad'; status='Failed'; code=1; calls='connect,codex version' }
-    ) {
-        Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value $mode
-        $row = & "$root/ai-update.ps1" -ConfigPath $config -Target R -Tool codex -TimeoutSeconds 2 -PassThru
-        $LASTEXITCODE | Should -Be $code
-        $row.Status | Should -Be $status
-        if ($mode -eq 'long-error') { $row.Message.Length | Should -Be 1024 }
-        if ($mode -eq 'oversize') { $row.Message | Should -Match 'too long' }
-        if ($mode -eq 'prerelease') { $row.Message | Should -Match '1\.2\.0-beta\.1' }
-        (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be $calls
-    }
-
-    It 'does not treat an SSH diagnostic as permission to install Codex' {
-        Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value transport-missing
-        $row = & "$root/Setup-AiCli.ps1" -ConfigPath $config -Target R -PassThru
-        $LASTEXITCODE | Should -Be 1
-        $row.Status | Should -Be 'Failed'
-        (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be 'connect,codex version'
-    }
-
-    It 'checks a missing Codex install once on WSL after a lost reply' {
-        Set-Content -LiteralPath "$wsl/mode" -NoNewline -Value install
-        $row = & "$root/Setup-AiCli.ps1" -ConfigPath $config -Target Linux -PassThru
-        $LASTEXITCODE | Should -Be 0
-        $row.Status | Should -Be 'Installed'
-        $row.Version | Should -Be '1.1.0'
-        (Get-Content -LiteralPath "$wsl/requests") -join ',' |
-            Should -Be 'connect,codex version,codex install,connect,codex version'
-    }
-}
-
-Describe 'Client execution' {
     BeforeEach {
-        $testRoot = Join-Path $TestDrive "native clients $([guid]::NewGuid())"
-        $bin = Join-Path $testRoot '.local/bin'
+        $script:testRoot = Join-Path $TestDrive "native clients $([guid]::NewGuid())"
+        $script:bin = Join-Path $testRoot '.local/bin'
         $null = New-Item -ItemType Directory -Force -Path $bin
-        $script:site = [pscustomobject]@{ Name='Test'; Kind='Local'; BinDirectory=$bin }
-        if (!$IsWindows) {
-            $script:previousHome = $env:HOME
-            $script:previousPath = $env:PATH
-            $env:HOME = $testRoot
-            $env:PATH = "$($testRoot):/usr/bin:/bin"
+        $script:config = "$testRoot/targets.json"
+        if ($IsWindows) {
+            $script:ssh = "$testRoot/System32/OpenSSH"
+            $script:wsl = "$testRoot/System32"
+            $null = New-Item -ItemType Directory -Path $ssh -Force
+            Copy-Item -LiteralPath $fixture -Destination "$ssh/ssh.exe"
+            Copy-Item -LiteralPath $fixture -Destination "$wsl/wsl.exe"
+            '[{"Name":"Remote","Kind":"SSH","Host":"fixture.invalid","Aliases":["R"]},{"Name":"Linux","Kind":"WSL","User":"tester"}]' |
+                Set-Content -LiteralPath $config
+        } else {
+            foreach ($tool in 'ssh','curl') {
+                Set-Content -LiteralPath "$testRoot/$tool" -Value "#!/bin/sh`ntouch '$testRoot/unexpected-$tool'`nexit 1"
+                chmod +x "$testRoot/$tool"
+            }
         }
     }
 
     AfterEach {
-        if (!$IsWindows) {
-            $env:PATH = $previousPath
-            $env:HOME = $previousHome
+        "$testRoot/unexpected-ssh" | Should -Not -Exist
+        "$testRoot/unexpected-curl" | Should -Not -Exist
+    }
+
+    Context 'Windows transports' -Skip:(!$IsWindows) {
+        It 'runs targets in parallel, keeps their order and makes dry runs read-only' {
+            Set-Content -LiteralPath "$ssh/mode","$wsl/mode" -NoNewline -Value parallel
+            $rows = Invoke-TestCli @('versions','--config',$config,'--target','Linux,R,Remote','--jobs','2')
+            $rows.target -join ',' | Should -Be 'Remote,Remote,Linux,Linux'
+            $rows.version -join ',' | Should -Be '2.0.0,1.0.0,2.0.0,1.0.0'
+            Set-Content -LiteralPath "$ssh/mode","$wsl/mode" -NoNewline -Value sequential
+            $rows = Invoke-TestCli @('update','--config',$config,'--all','--jobs','1','--dry-run')
+            $rows.status -join ',' | Should -Be 'Skipped,Skipped,Skipped,Skipped'
+            foreach ($dir in $ssh,$wsl) {
+                (Get-Content -LiteralPath "$dir/requests") -join ',' |
+                    Should -Be 'connect,claude version,codex version,connect,claude version,codex version'
+            }
         }
+
+        It 'handles the SSH fixture case <mode>' -ForEach @(
+            @{ mode='noisy'; status='Updated'; code=0; calls='connect,codex version,codex update,codex version' }
+            @{ mode='long-error'; status='Failed'; code=1; calls='connect,codex version' }
+            @{ mode='oversize'; status='Failed'; code=1; calls='connect,codex version' }
+            @{ mode='oversize-write'; status='Unverified'; code=3; calls='connect,codex version,codex update,connect,codex version' }
+            @{ mode='prerelease'; status='Unverified'; code=3; calls='connect,codex version,codex update,codex version' }
+            @{ mode='denied'; status='Failed'; code=1; calls='connect,codex version' }
+            @{ mode='retry'; status='Updated'; code=0; calls='connect,codex version,connect,codex version,codex update,codex version' }
+            @{ mode='drop'; status='Updated'; code=0; calls='connect,codex version,codex update,connect,codex version' }
+            @{ mode='slow'; status='Unverified'; code=3; calls='connect,codex version,codex update,connect,codex version' }
+            @{ mode='mismatch'; status='Unverified'; code=3; calls='connect,codex version,codex update,codex version' }
+            @{ mode='bad'; status='Failed'; code=1; calls='connect,codex version' }
+        ) {
+            Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value $mode
+            $row = Invoke-TestCli @('update','--config',$config,'--target','R','--tool','codex','--timeout','2','--yes') $code
+            $row.status | Should -Be $status
+            if ($mode -eq 'long-error') { $row.message.Length | Should -Be 1024 }
+            if ($mode -eq 'oversize') { $row.message | Should -Match 'too long' }
+            if ($mode -eq 'prerelease') { $row.message | Should -Match '1\.2\.0-beta\.1' }
+            (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be $calls
+        }
+
+        It 'does not treat an SSH diagnostic as permission to install Codex' {
+            Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value transport-missing
+            $row = Invoke-TestCli @('install','codex','--config',$config,'--target','R','--yes') 1
+            $row.status | Should -Be 'Failed'
+            (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be 'connect,codex version'
+        }
+
+        It 'verifies a WSL install after a lost reply and never replays it' {
+            Set-Content -LiteralPath "$wsl/mode" -NoNewline -Value install
+            $options = @('install','codex','--config',$config,'--target','Linux')
+            $preview = Invoke-TestCli ($options + '--dry-run')
+            $preview.status | Should -Be 'Skipped'
+            $row = Invoke-TestCli ($options + '--yes')
+            $row.status | Should -Be 'Installed'
+            $row.version | Should -Be '1.1.0'
+            (Get-Content -LiteralPath "$wsl/requests") -join ',' |
+                Should -Be 'connect,codex version,connect,codex version,codex install,connect,codex version'
+        }
+    }
+
+    It 'checks both clients on the local machine with no config' {
+        New-TestClient codex
+        New-TestClient claude
+        $result = Invoke-TestCli @('versions')
+        $result.tool -join ',' | Should -Be 'claude,codex'
+        $result.status -join ',' | Should -Be 'OK,OK'
+        $result.version -join ',' | Should -Be '1.0.0,1.0.0'
+        $plain = Receive-TestCli (Start-TestCli @('versions','--plain'))
+        $plain | Should -Match 'Claude Code'
+        $plain | Should -Match 'Codex'
+        $plain | Should -Not -Match '\x1b'
+    }
+
+    It 'defaults to the local target even with a configured remote' {
+        New-TestClient codex
+        '[{"Name":"Remote","Kind":"SSH","Host":"fixture.invalid"},{"Name":"Desk","Kind":"Local"}]' |
+            Set-Content -LiteralPath $config
+        $row = Invoke-TestCli @('update','--config',$config,'--tool','codex','--yes')
+        $row.target | Should -Be 'Desk'
+        $row.status | Should -Be 'Updated'
+        if ($IsWindows) { "$ssh/requests" | Should -Not -Exist }
+    }
+
+    It 'rejects invalid targets before updating a valid local machine' {
+        New-TestClient codex
+        foreach ($other in @(
+            '{"Name":"Remote","Kind":"SSH","Host":"-V"}'
+            '{"Name":"Remote","Kind":"SSH","Host":"fixture.invalid","User":"-"}'
+            '{"Name":"Remote","Kind":"SSH","Host":"fixture.invalid","User":[]}'
+            '{"Name":"Remote","Kind":"SSH","Host":"fixture.invalid","Aliases":["pc"]}'
+            '{"Name":"Other","Kind":"Local"}'
+        )) {
+            ('[{"Name":"PC","Kind":"Local"},' + $other + ']') | Set-Content -LiteralPath $config
+            $null = Receive-TestCli (Start-TestCli @('update','--config',$config,'--all','--yes')) 2
+            "$bin/codex.calls" | Should -Not -Exist
+        }
+    }
+
+    It 'refuses a noninteractive write without approval' {
+        New-TestClient codex
+        $null = Receive-TestCli (Start-TestCli @('update','--tool','codex')) 2
+        "$bin/codex.calls" | Should -Not -Exist
+    }
+
+    It 'reports a missing client without installing it on update' {
+        $row = Invoke-TestCli @('update','--tool','codex','--yes') 1
+        $row.status | Should -Be 'Missing'
+        $row.version | Should -BeNullOrEmpty
+        "$bin/codex.calls" | Should -Not -Exist
     }
 
     It 'uses the native exit code even if a background process outlives the client' -Skip:(!$IsWindows) {
         New-TestClient codex
         Set-Content "$bin/codex.background" 'background'
         Set-Content "$bin/codex.fail" 'fail'
+        $helper = $null
         try {
-            $rows = @(& $worker -Site $site -Tool codex -Action Update -TimeoutSeconds 4)
-            $rows[-1].Status | Should -Be Failed
-            $rows[-1].Message | Should -Match 'code 7'
-            Get-Process -Id (Get-Content "$bin/codex.pid") | Should -Not -BeNullOrEmpty
+            $row = Invoke-TestCli @('update','--tool','codex','--yes','--timeout','10') 1
+            $row.status | Should -Be Failed
+            $row.message | Should -Match 'code 7'
+            $helper = Get-Process -Id (Get-Content "$bin/codex.pid") -ErrorAction Stop
+            $helper.HasExited | Should -BeFalse
         } finally {
-            if (Test-Path "$bin/codex.pid") {
-                Stop-Process -Id (Get-Content "$bin/codex.pid") -ErrorAction SilentlyContinue
+            Set-Content "$bin/codex.release" 'done'
+            if ($helper) {
+                try { $helper.WaitForExit(5000) | Should -BeTrue }
+                finally { $helper.Dispose() }
             }
         }
     }
@@ -214,95 +281,77 @@ Describe 'Client execution' {
     It 'excludes the trailing ellipsis from a Claude prerelease hint' -Skip:(!$IsWindows) {
         New-TestClient claude
         Set-Content "$bin/claude.beta" 'beta'
-        $rows = @(& $worker -Site $site -Tool claude -Action Update)
-        $rows[-1].Status | Should -Be Updated
-        $rows[-1].Version | Should -Be '1.0.1-beta.1'
+        $row = Invoke-TestCli @('update','--tool','claude','--yes')
+        $row.status | Should -Be Updated
+        $row.version | Should -Be '1.0.1-beta.1'
     }
 
-    It 'rejects an oversized version hint even across a Bash read boundary' -Skip:$IsWindows {
+    It 'rejects a bad update hint in Bash output (<mode>)' -Skip:$IsWindows -ForEach @(
+        @{ mode = 'progress'; expected = 'Expected 1.2.0. Found 1.1.0.' }
+        @{ mode = 'suffix'; expected = 'too long' }
+        @{ mode = 'oversize'; expected = 'too long' }
+    ) {
         New-TestClient codex
-        Set-Content "$bin/codex.suffix" 'suffix'
-        $rows = @(& $worker -Site $site -Tool codex -Action Update)
-        $rows[-1].Status | Should -Be 'Unverified'
-        $rows[-1].Message | Should -Match 'too long'
+        Set-Content "$bin/codex.$mode" $mode
+        $row = Invoke-TestCli @('update','--tool','codex','--yes','--timeout','5') 3
+        $row.status | Should -Be 'Unverified'
+        $row.message | Should -Match ([regex]::Escape($expected))
         @(Get-Content "$bin/codex.calls").Count | Should -Be 1
     }
 
-    It 'fails if the executable disappears after the version check' -Skip:(!$IsWindows) {
+    It 'fails before an update can start after a native client change (<mode>)' -Skip:(!$IsWindows) -ForEach @(
+        @{ mode = 'disappear' }
+        @{ mode = 'broken' }
+    ) {
         New-TestClient codex
-        Set-Content "$bin/codex.disappear" 'disappear'
-        $rows = @(& $worker -Site $site -Tool codex -Action Update)
-        $rows.Status -join ',' | Should -Be 'Checking,Updating,Failed'
-        "$bin/codex.calls" | Should -Not -Exist
-    }
-
-    It 'keeps a version hint after Bash progress and treats embedded status text as data' -Skip:$IsWindows {
-        New-TestClient codex
-        Set-Content "$bin/codex.progress" 'progress'
-        $rows = @(& $worker -Site $site -Tool codex -Action Update)
-        $rows[-1].Status | Should -Be 'Unverified'
-        $rows[-1].Message | Should -Be 'Expected 1.2.0. Found 1.1.0.'
-        @(Get-Content "$bin/codex.calls").Count | Should -Be 1
-    }
-
-    It 'reports a failed launch before a native update starts' -Skip:(!$IsWindows) {
-        New-TestClient codex
-        Set-Content "$bin/codex.broken" 'replace'
-        $rows = @(& $worker -Site $site -Tool codex -Action Update)
-        $rows.Status -join ',' | Should -Be 'Checking,Updating,Failed'
-        $rows[-1].Message | Should -Not -BeNullOrEmpty
+        Set-Content "$bin/codex.$mode" $mode
+        $row = Invoke-TestCli @('update','--tool','codex','--yes') 1
+        $row.status | Should -Be 'Failed'
+        $row.before | Should -Be '1.0.0'
+        $row.message | Should -Not -BeNullOrEmpty
         "$bin/codex.calls" | Should -Not -Exist
     }
 
     It 'reads a native version after carriage return progress' -Skip:(!$IsWindows) {
         New-TestClient codex
         Set-Content "$bin/codex.progress" 'progress'
-        $rows = @(& $worker -Site $site -Tool codex)
-        $rows[-1].Version | Should -Be '1.2.3-beta.1+build'
+        $row = Invoke-TestCli @('versions','--tool','codex')
+        $row.version | Should -Be '1.2.3-beta.1+build'
     }
 
     It 'rejects a second Windows writer while allowing a reader' -Skip:(!$IsWindows) {
         New-TestClient codex
-        $name = 'Local\Vtilities.ClientUpdate.' + [StringComparer]::OrdinalIgnoreCase.GetHashCode($bin)
-        $mutex = [Threading.Mutex]::new($true, $name)
+        Set-Content "$bin/codex.hold" 'hold'
+        $command = @('update','--tool','codex','--yes','--timeout','15','--json')
+        $first = Start-TestCli $command
         try {
-            $job = Start-ThreadJob {
-                & $using:worker -Site $using:site -Tool codex -Action Update
-                & $using:worker -Site $using:site -Tool codex -Action Version
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while (!(Test-Path "$bin/codex.calls") -and !$first.Process.HasExited -and $timer.Elapsed.TotalSeconds -lt 10) {
+                Start-Sleep -Milliseconds 20
             }
-            $rows = @(Receive-Job -Job $job -Wait -AutoRemoveJob)
-            $rows.Status -join ',' | Should -Be 'Failed,Checking,OK'
-            "$bin/codex.calls" | Should -Not -Exist
+            "$bin/codex.calls" | Should -Exist
+            $second = Receive-TestCli (Start-TestCli $command) 1 | ConvertFrom-Json
+            $second.status | Should -Be 'Failed'
+            (Invoke-TestCli @('versions','--tool','codex')).status | Should -Be 'OK'
         } finally {
-            $mutex.ReleaseMutex()
-            $mutex.Dispose()
+            Set-Content "$bin/codex.release" 'done'
+            $result = Receive-TestCli $first | ConvertFrom-Json
         }
+        $result.status | Should -Be 'Updated'
+        @(Get-Content "$bin/codex.calls").Count | Should -Be 1
+        (Invoke-TestCli @('update','--tool','codex','--yes')).status | Should -Be 'Unchanged'
     }
 
-    It 'supplies the Windows installer with the OS in a restricted environment' -Skip:(!$IsWindows) {
-        New-TestClient codex
-        $previousOS = $env:OS
-        try {
-            $env:OS = $null
-            $events = @(& $worker -Site $site -Tool codex -Action Update)
-            $events[-1].Status | Should -Be 'Updated'
-            $env:OS | Should -BeNullOrEmpty
-        } finally { $env:OS = $previousOS }
-    }
-
-    It 'reports both target versions during updates and verifies both installed versions' {
+    It 'updates both clients once and verifies both installed versions' {
         New-TestClient claude
         New-TestClient codex
-        $events = @(& $worker -Site $site -Action Update)
-        foreach ($client in 'claude','codex') {
-            $rows = @($events | Where-Object Tool -EQ $client)
-            $rows[-1].Status | Should -Be 'Updated'
-            $rows[-1].Version | Should -Be '1.0.1'
-            $rows[-1].Before | Should -Be '1.0.0'
-            $candidate = @($rows | Where-Object { $_.Status -eq 'Updating' -and $_.Version -eq '1.0.1' })
-            $candidate.Count | Should -Be 1
-            @($rows | Where-Object Version -Like '10.*').Count | Should -Be 0
-            @(Get-Content "$bin/$client.calls").Count | Should -Be 1
+        $rows = Invoke-TestCli @('update','--yes')
+        $rows.tool -join ',' | Should -Be 'claude,codex'
+        foreach ($row in $rows) {
+            $row.status | Should -Be 'Updated'
+            $row.version | Should -Be '1.0.1'
+            $row.before | Should -Be '1.0.0'
+            @(Get-Content "$bin/$($row.tool).calls").Count | Should -Be 1
         }
         if (!$IsWindows) {
             flock -n $testRoot true
@@ -315,71 +364,65 @@ Describe 'Client execution' {
         New-TestClient codex
         Set-Content "$bin/claude.fail" 'fail'
         Set-Content "$bin/codex.state" '1.0.1'
-        $events = @(& $worker -Site $site -Action Update)
-        ($events | Where-Object Status -EQ Failed).Message | Should -Be 'The update command exited with code 7. Download failed.'
-        $events[-1].Status | Should -Be 'Unchanged'
+        $rows = Invoke-TestCli @('update','--yes') 1
+        $rows.status -join ',' | Should -Be 'Failed,Unchanged'
+        $rows[0].message | Should -Be 'The update command exited with code 7. Download failed.'
     }
 
     It 'times out an unresponsive version command without starting an update' {
         New-TestClient codex
         Set-Content "$bin/codex.slow" 'slow'
-        $events = @(& $worker -Site $site -Tool codex -Action Update -TimeoutSeconds 1)
-        $events[-1].Status | Should -Be 'Failed'
-        $events[-1].Message | Should -Match 'timed out'
+        $row = Invoke-TestCli @('update','--tool','codex','--yes','--timeout','1') 1
+        $row.status | Should -Be 'Failed'
+        $row.message | Should -Match 'timed out'
         "$bin/codex.calls" | Should -Not -Exist
     }
 
     It 'accepts 64 KiB of text after Bash drops a NUL byte' -Skip:$IsWindows {
         New-TestClient codex
         Set-Content "$bin/codex.boundary" 'boundary'
-        $events = @(& $worker -Site $site -Tool codex)
-        $events[-1].Status | Should -Be 'OK'
-        $events[-1].Version | Should -Be '1.0.0'
+        $row = Invoke-TestCli @('versions','--tool','codex')
+        $row.status | Should -Be 'OK'
+        $row.version | Should -Be '1.0.0'
     }
 
-    It 'rejects a long Bash line before the client closes it' -Skip:$IsWindows {
-        New-TestClient codex
-        Set-Content "$bin/codex.oversize" 'oversize'
-        $events = @(& $worker -Site $site -Tool codex -Action Update -TimeoutSeconds 5)
-        $events[-1].Status | Should -Be 'Unverified'
-        $events[-1].Message | Should -Match 'too long'
-        @(Get-Content "$bin/codex.calls").Count | Should -Be 1
-    }
-
-    It 'does not download an absent client or overwrite a second native copy' -Skip:$IsWindows {
-        Set-Content "$testRoot/curl" "#!/bin/sh`ntouch '$testRoot/downloaded'`nexit 1"
-        chmod +x "$testRoot/curl"
-        $events = @(& $worker -Site $site -Action Update -Tool codex)
-        $events[-1].Status | Should -Be 'Missing'
+    It 'does not overwrite a second native copy' -Skip:$IsWindows {
         Set-Content "$testRoot/codex" "#!/bin/sh`nexit 1"
         chmod +x "$testRoot/codex"
-        $events = @(& $worker -Site $site -Action Update -Tool codex -InstallMissingCodex)
-        $events[-1].Status | Should -Be 'Failed'
-        $events[-1].Message | Should -Match 'Another copy exists on PATH'
-        "$testRoot/downloaded" | Should -Not -Exist
+        $row = Invoke-TestCli @('install','codex','--yes') 1
+        $row.status | Should -Be 'Failed'
+        $row.message | Should -Match 'Another copy exists on PATH'
     }
 
-    It 'does not update a client during a read or a request to install missing clients' {
+    It 'downloads only on explicit Linux install and verifies the installed client' -Skip:$IsWindows {
+        $curl = @'
+#!/usr/bin/env bash
+set -eu
+[[ ${@: -2:1} == -o ]]
+echo download >>"$HOME/calls"
+cat >"${!#}" <<'INSTALL'
+set -eu
+[ "$CODEX_INSTALL_DIR" = "$HOME/.local/bin" ]
+printf '#!/bin/sh\necho codex-cli 1.0.1\n' >"$CODEX_INSTALL_DIR/codex"
+chmod +x "$CODEX_INSTALL_DIR/codex"
+INSTALL
+'@
+        Set-Content -LiteralPath "$testRoot/curl" -Value $curl.Replace("`r",'')
+        chmod +x "$testRoot/curl"
+        (Invoke-TestCli @('install','codex','--dry-run')).status | Should -Be 'Skipped'
+        "$testRoot/calls" | Should -Not -Exist
+        $row = Invoke-TestCli @('install','codex','--yes')
+        $row.status | Should -Be 'Installed'
+        $row.version | Should -Be '1.0.1'
+        @(Get-Content "$testRoot/calls").Count | Should -Be 1
+    }
+
+    It 'leaves existing clients alone for reads, dry runs and installs' {
         New-TestClient codex
-        foreach ($action in 'Version','Install') {
-            $events = @(& $worker -Site $site -Action $action -Tool codex -InstallMissingCodex)
-            $events[-1].Status | Should -Be 'OK'
-        }
+        (Invoke-TestCli @('versions','--tool','codex')).status | Should -Be 'OK'
+        (Invoke-TestCli @('update','--tool','codex','--dry-run')).status | Should -Be 'Skipped'
+        (Invoke-TestCli @('install','codex','--yes')).status | Should -Be 'OK'
         "$bin/codex.calls" | Should -Not -Exist
-    }
-
-    It 'refuses SSH options in the host field' {
-        $unsafe = [pscustomobject]@{ Name='Invalid'; Kind='SSH'; Host='-V' }
-        $events = @(& $worker -Site $unsafe -Action Update -Tool claude)
-        $events[-1].Status | Should -Be 'Failed'
-        $events[-1].Message | Should -Match 'Invalid SSH alias'
-    }
-
-    It 'rejects a user who bypasses the remote account check' {
-        $unsafe = [pscustomobject]@{ Name='Invalid'; Kind='SSH'; Host='test.invalid'; User='-' }
-        $events = @(& $worker -Site $unsafe -Action Version -Tool claude)
-        $events[-1].Status | Should -Be 'Failed'
-        $events[-1].Message | Should -Match 'Invalid user name'
     }
 
     Context 'SSH transport' -Skip:$IsWindows {
@@ -403,27 +446,28 @@ fi
 '@
             Set-Content "$testRoot/ssh" $ssh.Replace("`r",'')
             chmod +x "$testRoot/ssh"
-            $script:server = [pscustomobject]@{ Name='Test'; Kind='SSH'; Host='test.invalid'; User=(id -un) }
+            $server = [pscustomobject]@{ Name='Test'; Kind='SSH'; Host='test.invalid'; User=(id -un) }
+            ConvertTo-Json -InputObject @($server) | Set-Content -LiteralPath $config
             New-TestClient codex
         }
 
         It 'uses the same connection after a client error' {
             New-TestClient claude
             Set-Content "$bin/claude.fail" 'fail'
-            $events = @(& $worker -Site $server -Action Update -TimeoutSeconds 5)
+            $events = Invoke-TestCli @('update','--config',$config,'--target','Test','--yes','--timeout','5') 1
             ($events | Where-Object Status -EQ Failed).Tool | Should -Be 'claude'
             $events[-1].Status | Should -Be 'Updated'
             @(Get-Content "$testRoot/connections").Count | Should -Be 1
         }
 
         It 'reports <outcome> after a lost reply without a second write' -ForEach @(
-            @{ outcome = 'Updated' }
-            @{ outcome = 'Unverified' }
+            @{ outcome = 'Updated'; code = 0 }
+            @{ outcome = 'Unverified'; code = 3 }
         ) {
             Set-Content "$testRoot/drop" 'drop'
             if ($outcome -eq 'Unverified') { Set-Content "$bin/codex.keep" 'keep' }
-            $events = @(& $worker -Site $server -Action Update -Tool codex -TimeoutSeconds 5)
-            $events[-1].Status | Should -Be $outcome
+            $events = Invoke-TestCli @('update','--config',$config,'--all','--tool','codex','--yes','--timeout','5') $code
+            $events.status | Should -Be $outcome
             @(Get-Content "$bin/codex.calls").Count | Should -Be 1
             @(Get-Content "$testRoot/connections").Count | Should -Be 2
             (Get-Content "$testRoot/requests") -join ',' | Should -Be 'codex version,codex update,codex version'

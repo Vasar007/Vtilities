@@ -1,31 +1,45 @@
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("vtilities-ai supports Windows and Linux.");
+
+mod cli;
+mod display;
+mod operation;
 mod output;
 mod session;
 
-use std::{io, path::PathBuf, thread, time::Duration};
+use serde::Serialize;
+use std::{
+    io::{self, IsTerminal, Write},
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
-use serde::Deserialize;
-use serde_json::json;
+static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-use output::Output;
-use session::Session;
+fn cancelled() -> bool {
+    CANCELLED.load(Ordering::Acquire)
+}
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Local,
     Wsl,
     Ssh,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Version,
     Update,
     Install,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 enum Client {
     Claude,
@@ -41,17 +55,14 @@ impl Client {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug)]
 struct Request {
     target: String,
     kind: Kind,
     host: String,
     user: String,
-    bin: PathBuf,
-    pwsh: PathBuf,
     tools: Vec<Client>,
     action: Action,
-    install: bool,
     timeout: u64,
 }
 
@@ -61,210 +72,212 @@ impl Request {
     }
 }
 
-enum RequestError {
-    Launch(io::Error),
-    Interrupted(io::Error),
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+enum Status {
+    Pending,
+    Checking,
+    Updating,
+    Installing,
+    Verifying,
+    Retrying,
+    OK,
+    Updated,
+    Installed,
+    Unchanged,
+    Failed,
+    Missing,
+    Unverified,
+    Cancelled,
+    Skipped,
 }
 
-struct Operation<'a> {
-    site: &'a Request,
-    client: Client,
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Row {
+    target: String,
+    tool: Client,
     before: String,
-    candidate: String,
-    output: Output,
-    session: &'a mut Option<Session>,
+    version: String,
+    status: Status,
+    message: String,
 }
 
-impl Operation<'_> {
-    fn event(&self, status: &str, version: &str, message: &str, detail: &str) {
-        println!(
-            "{}",
-            json!({
-                "Target": self.site.target, "Tool": self.client.name(), "Before": self.before,
-                "Version": version, "Status": status, "Message": message, "Detail": detail
-            })
-        );
+fn confirm(plan: &cli::Plan) -> Result<bool, String> {
+    let first = &plan.sites[0];
+    if first.action == Action::Version || plan.dry_run || plan.yes {
+        return Ok(true);
     }
-
-    fn request(&mut self, command: &str, stage: &str) -> Result<i32, RequestError> {
-        self.output.clear();
-        let mut session = match self.session.take() {
-            Some(session) => session,
-            None => match Session::start(self.site, self.client, command)
-                .map_err(RequestError::Launch)?
-            {
-                Some(session) => session,
-                None if command != "version" => {
-                    return Err(RequestError::Launch(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "The client is missing.",
-                    )));
-                }
-                None => {
-                    self.output.push("MISSING");
-                    self.output.read_version(self.client, "MISSING");
-                    return Ok(0);
-                }
-            },
-        };
-        let code = session
-            .execute(self.site, self.client, command, |line| {
-                self.output.push(line);
-                if command == "version" {
-                    self.output.read_version(self.client, line);
-                } else if let Some(version) = Output::candidate(self.client, line)
-                    && self.candidate != version
-                {
-                    self.candidate = version;
-                    self.event(stage, &self.candidate, "", "");
-                }
-            })
-            .map_err(RequestError::Interrupted)?;
-        if !self.site.native() {
-            *self.session = Some(session);
-        }
-        Ok(code)
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() || plan.json {
+        return Err("Use --yes to approve changes or --dry-run to preview them.".into());
     }
-
-    fn version(&mut self) -> Result<String, String> {
-        let mut retries = 0;
-        loop {
-            match self.request("version", "Checking") {
-                Ok(0) => return self.output.version(),
-                Ok(code) => return Err(self.output.failure("version", code)),
-                Err(RequestError::Launch(error)) => return Err(error.to_string()),
-                Err(RequestError::Interrupted(error)) => {
-                    let reason = error.to_string();
-                    let lower = reason.to_lowercase();
-                    let reason = output::diagnostic(&reason);
-                    if self.site.kind != Kind::Ssh
-                        || error.kind() == io::ErrorKind::InvalidData
-                        || retries == 2
-                        || [
-                            "permission denied",
-                            "host key",
-                            "wrong user",
-                            "bad configuration",
-                        ]
-                        .iter()
-                        .any(|s| lower.contains(s))
-                    {
-                        return Err(reason);
-                    }
-                    self.event("Retrying", &self.candidate, &reason, "");
-                    thread::sleep(Duration::from_secs(1 << retries));
-                    retries += 1;
-                }
+    let names = plan
+        .sites
+        .iter()
+        .map(|s| s.target.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tools = first
+        .tools
+        .iter()
+        .map(|t| t.name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    write!(
+        io::stderr(),
+        "{:?} {tools} on {names}? [y/N] ",
+        first.action
+    )
+    .map_err(|e| e.to_string())?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(io::stdin().read_line(&mut line).map(|_| line));
+    });
+    while !cancelled() {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(line)) => {
+                return Ok(matches!(
+                    line.trim().to_ascii_lowercase().as_str(),
+                    "y" | "yes"
+                ));
             }
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Input closed.".into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+    Ok(false)
+}
 
-    fn verify(
-        &mut self,
-        interruption: Option<io::Error>,
-    ) -> Result<(&'static str, String), String> {
-        let version = self.version()?;
-        if let Some(error) = &interruption
-            && error.kind() == io::ErrorKind::InvalidData
-        {
-            return Err(error.to_string());
-        }
-        if version.is_empty() {
-            return Err("The client is missing after the update.".into());
-        }
-        if !self.candidate.is_empty() && !version.eq_ignore_ascii_case(&self.candidate) {
-            return Err(format!("Expected {}. Found {version}.", self.candidate));
-        }
-        let status = if self.before.is_empty() {
-            "Installed"
-        } else if !self.before.eq_ignore_ascii_case(&version) {
-            "Updated"
-        } else if interruption.is_some() {
-            return Err("The connection closed before the update result arrived.".into());
-        } else {
-            "Unchanged"
-        };
-        Ok((status, version))
+fn run(plan: cli::Plan) -> u8 {
+    let mut display = display::Display::new(plan.json, plan.plain, plan.verbose);
+    let mut rows = Vec::new();
+    let mut tasks = Vec::new();
+    for site in &plan.sites {
+        tasks.push((site, rows.len()));
+        rows.extend(site.tools.iter().map(|&tool| Row {
+            target: site.target.clone(),
+            tool,
+            before: String::new(),
+            version: String::new(),
+            status: Status::Pending,
+            message: String::new(),
+        }));
     }
-
-    fn run(&mut self) {
-        self.event("Checking", "", "", "");
-        self.before = match self.version() {
-            Ok(version) => version,
-            Err(reason) => return self.event("Failed", "", &reason, &self.output.detail()),
-        };
-        let (command, stage) = if self.before.is_empty() {
-            if self.site.native()
-                || self.client != Client::Codex
-                || self.site.action == Action::Version
-                || !(self.site.install || self.site.action == Action::Install)
-            {
-                return self.event("Missing", "", "The client is missing.", "");
+    let mut writing = vec![false; rows.len()];
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::sync_channel(64);
+    let mut live = true;
+    thread::scope(|scope| {
+        for _ in 0..plan.jobs.min(tasks.len()) {
+            let tx = tx.clone();
+            let tasks = &tasks;
+            let next = &next;
+            scope.spawn(move || {
+                while !cancelled() {
+                    let Some(&(site, offset)) = tasks.get(next.fetch_add(1, Ordering::Relaxed))
+                    else {
+                        break;
+                    };
+                    // A failed target must not discard the results of other targets.
+                    let _ = std::panic::catch_unwind(|| {
+                        operation::execute(site, offset, plan.dry_run, &tx)
+                    });
+                }
+            });
+        }
+        drop(tx);
+        for operation::Event { index, row, detail } in rx {
+            if matches!(row.status, Status::Updating | Status::Installing) {
+                writing[index] = true;
             }
-            ("install", "Installing")
-        } else if self.site.action == Action::Update {
-            ("update", "Updating")
-        } else {
-            return self.event("OK", &self.before, "", "");
-        };
-
-        self.event(stage, "", "", "");
-        // The installer can outlive a broken connection. Only version reads can retry.
-        let interruption = match self.request(command, stage) {
-            Ok(0) => None,
-            Ok(code) => {
-                return self.event(
-                    "Failed",
-                    "",
-                    &self.output.failure(command, code),
-                    &self.output.detail(),
+            if plan.verbose && !detail.is_empty() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "{} / {}\n{detail}",
+                    row.target,
+                    row.tool.name()
                 );
             }
-            Err(RequestError::Launch(error)) => {
-                return self.event("Failed", "", &error.to_string(), "");
+            rows[index] = row;
+            if live && display.progress(&rows).is_err() {
+                live = false;
             }
-            Err(RequestError::Interrupted(error)) => {
-                self.event(
-                    "Retrying",
-                    &self.candidate,
-                    &output::diagnostic(&error.to_string()),
-                    "",
-                );
-                Some(error)
-            }
-        };
-        let detail = self.output.detail();
-        self.event("Verifying", &self.candidate, "", "");
-        match self.verify(interruption) {
-            Ok((status, version)) => self.event(status, &version, "", &detail),
-            Err(reason) => self.event(
-                "Unverified",
-                "",
-                &reason,
-                &format!("{detail}\n{}", self.output.detail()),
-            ),
         }
+    });
+    for (row, wrote) in rows.iter_mut().zip(writing) {
+        if matches!(
+            row.status,
+            Status::Pending
+                | Status::Checking
+                | Status::Updating
+                | Status::Installing
+                | Status::Verifying
+                | Status::Retrying
+        ) {
+            row.version.clear();
+            row.status = if wrote {
+                Status::Unverified
+            } else if cancelled() {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            };
+            row.message = if wrote {
+                "Write interrupted. Check the version."
+            } else if cancelled() {
+                "Cancelled."
+            } else {
+                "Target stopped unexpectedly."
+            }
+            .to_owned();
+        }
+    }
+    let output = display.finish(&rows);
+    if let Err(ref error) = output {
+        let _ = writeln!(io::stderr(), "Cannot write results: {error}");
+    }
+    if cancelled() {
+        130
+    } else if rows.iter().any(|r| r.status == Status::Unverified) {
+        3
+    } else if output.is_err()
+        || rows.iter().any(|r| {
+            matches!(
+                r.status,
+                Status::Failed | Status::Missing | Status::Cancelled
+            )
+        })
+    {
+        1
+    } else {
+        0
     }
 }
 
-fn main() -> io::Result<()> {
-    let site: Request = serde_json::from_reader(io::stdin().lock())?;
-    if !(1..=86400).contains(&site.timeout) || site.tools.is_empty() {
-        return Err(io::Error::other("Invalid worker request."));
+fn start() -> Result<u8, String> {
+    let plan = cli::parse()?;
+    #[cfg(windows)]
+    session::isolate_stdio().map_err(|e| format!("Cannot isolate standard handles: {e}"))?;
+    ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Release))
+        .map_err(|e| format!("Cannot install cancellation handler: {e}"))?;
+    if !confirm(&plan)? {
+        return Ok(130);
     }
-    let mut session = None;
-    for client in [Client::Claude, Client::Codex] {
-        if site.tools.contains(&client) {
-            Operation {
-                site: &site,
-                client,
-                before: String::new(),
-                candidate: String::new(),
-                output: Output::default(),
-                session: &mut session,
-            }
-            .run();
+    Ok(run(plan))
+}
+
+fn main() -> ExitCode {
+    match start() {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "vtilities-ai: {error}");
+            ExitCode::from(2)
         }
     }
-    Ok(())
 }

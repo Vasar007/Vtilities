@@ -1,5 +1,6 @@
 # Local settings and transient files
 .local/
+/Sources/AiCli/target/
 .claude/worktrees/
 Work/
 Backups/

@@ -1,19 +1,17 @@
 # Vtilities
 
-Vtilities is a PowerShell 7 toolkit for Windows and Linux.
+Vtilities provides a standalone Rust CLI and PowerShell 7 tools for Windows and Linux.
 Check or update Claude Code and Codex across machines, run GitHub commands as a bot, create ZIP files and convert videos with FFmpeg.
 
 ## Start here
 
-Clone this repository and open PowerShell in its root folder.
-For client commands, [build the Rust worker once](Docs/Vtilities%20-%20Installation.md#build-the-client-worker)
-or copy a matching binary from a trusted build.
+For client commands, [download or build the CLI](Docs/Vtilities%20-%20Installation.md#standalone-ai-cli).
+Put the executable on PATH and run it from any shell. The other tools use PowerShell in the repository root.
 
-```powershell
-./Build-AiCli.ps1
-./ai-version.ps1
-./ai-update.ps1 -WhatIf
-./ai-update.ps1 -Tool codex
+```text
+vtilities-ai versions
+vtilities-ai update --dry-run
+vtilities-ai update --tool codex
 ```
 
 The default target is the local machine. Updates use the native clients that you already installed.
@@ -24,10 +22,10 @@ For .NET libraries, see [NuGet releases](Docs/Vtilities%20-%20NuGet.md) to valid
 
 | Command | Purpose |
 | --- | --- |
-| `./ai-version.ps1` | Read client versions without an update. |
-| `./ai-update.ps1` | Update installed clients and read their versions again. |
-| `./Update-ClaudeCode.ps1` | Update Claude Code only by default. |
-| `./Setup-AiCli.ps1` | Install a missing Codex client on a supported Linux target. |
+| `vtilities-ai versions` | Read client versions without an update. |
+| `vtilities-ai update` | Update installed clients and read their versions again. |
+| `vtilities-ai update --tool claude` | Update only Claude Code. |
+| `vtilities-ai install codex` | Install a missing Codex client on a Linux target. |
 | `./Import-Vtilities.ps1` | Load the file, archive and video commands. |
 | `./Remove-Vtilities.ps1` | Unload the module from this session. |
 | `./Install-GitHubBot.ps1` | Install the [GitHub bot launcher](Docs/Vtilities%20-%20GitHub%20Bot.md) outside the checkout. |

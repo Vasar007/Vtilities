@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The worker sends one request at a time. Only the client can produce data lines.
+# The CLI sends one request at a time. Only the client can produce data lines.
 set -u
 cd "$HOME" || exit 1
 export PATH="$HOME/.local/bin:$PATH"
@@ -73,6 +73,10 @@ exec 9<"$HOME" || exit 1
 locked=false
 while read -r client op; do
     if [[ $op != version && $locked == false ]]; then
+        if ! command -v flock >/dev/null; then
+            printf 'L:Updates require flock on the target.\nE:1\n'
+            continue
+        fi
         if ! flock -n 9; then
             printf 'L:Could not lock the target for updates.\nE:1\n'
             continue

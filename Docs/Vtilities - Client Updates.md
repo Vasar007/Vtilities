@@ -1,77 +1,73 @@
 # Client updates
 
-## Select a scope
+[Install the standalone CLI](Vtilities%20-%20Installation.md#standalone-ai-cli) on the machine that starts the work.
+The default target is local. Remote work requires an explicit selection.
 
-Run these examples in PowerShell after you [set up the targets](Vtilities%20-%20Installation.md).
-
-```powershell
-./ai-update.ps1 -Target PC,Server -WhatIf
-./ai-update.ps1 -Target PC,Server -Confirm
-./ai-version.ps1 -PassThru | Where-Object Status -ne OK
-./ai-update.ps1 -Tool codex -Target Server -InstallMissingCodex
+```text
+vtilities-ai versions
+vtilities-ai versions --all --json
+vtilities-ai update --target PC,Server --tool codex --dry-run
+vtilities-ai update --target PC,Server --tool codex
+vtilities-ai install codex --target Server --yes
 ```
 
-`-WhatIf` reads versions and skips changes. `-Confirm` asks once per target.
-If Codex is absent on Linux, `-InstallMissingCodex` allows the official installer to run.
+## Plan a run
+
+- Select targets by name or alias with `--target`. Repeat it or separate names with commas. Use `--all` for all targets.
+- Use `--config FILE` for a [target list](Vtilities%20-%20Installation.md#add-targets). The CLI validates the entire file before it starts a client.
+- `versions` and `update` select Claude Code and Codex by default. Choose one with `--tool claude` or `--tool codex`.
+- `update` only updates installed clients. `install codex` installs a missing client on Linux, WSL or SSH.
+- `--dry-run` reads versions without writes. Otherwise the CLI asks once for the selected plan.
+  Use `--yes` for unattended writes or writes with `--json`.
+- Set `--jobs` from 1 to 32. The default is four concurrent targets. Use 1 for sequential work.
+  Each operation has its own `--timeout` in seconds from 1 to 3600. The default is 600.
 
 ## Execution
 
 ```mermaid
 flowchart TD
-    Start[Select targets] --> Local[Local job]
-    Start --> Linux[WSL job]
-    Start --> Remote[One job per SSH host]
-    Local --> Read[Read each client version]
-    Linux --> Read
-    Remote --> Read
-    Read --> Change{Update requested?}
+    Plan[Validate targets and confirm writes] --> Pool[Run targets in parallel]
+    Pool --> Read[Read the installed version]
+    Read --> Change{Change needed and approved?}
     Change -->|No| Report[Report the result]
-    Change -->|Yes| Update[Run the installer once]
+    Change -->|Yes| Update[Run one update or install]
     Update -->|Success or lost reply| Verify[Read the installed version]
     Verify -->|Confirmed| Report
-    Verify -->|No reply| Retry[Retry the read on SSH]
-    Retry --> Report
+    Verify -->|Uncertain| Unknown[Report Unverified]
+    Update -->|Client error| Failure[Report Failed]
 ```
 
-PowerShell selects the targets, asks for approval and displays the results.
-Each job starts the [Rust worker](Vtilities%20-%20Installation.md#build-the-client-worker) for one target.
-The worker owns the client processes and their timeouts. It sends each result to PowerShell as a line of JSON.
-The default limit is four concurrent jobs. Set `-ThrottleLimit` to change it or use `-Sequential`.
-Each job runs one client at a time. In a normal run, both clients share one SSH or WSL session per target.
-The worker keeps the reported version even if later warnings fill the diagnostic log.
-Only client output can supply a version or signal a missing client. SSH and WSL diagnostics cannot trigger an installation.
-The worker reads version hints on separate progress lines, including lines that end with a carriage return.
-`-TimeoutSeconds` limits each client operation. The default is 600 seconds.
-Windows uses a local mutex to block a second writer. The Bash session holds a file lock across both clients.
-On Windows, the worker uses the native client exit code after both output streams close.
-A detached background process can continue after the client exits.
-If the reply to an update or installation is lost, the worker only reads the version again.
-It reports `Unverified` if it cannot confirm the change. It never repeats the write.
-The worker rejects a text line over 64 KiB to bound memory use.
-For Bash sessions, this limit applies to the forwarded text. Bash drops NUL bytes before it sends the line.
-During an update, a line over the limit triggers a version check and an `Unverified` result.
-If you stop an installer, read the installed version before you try again.
-If the worker stops during a write or its final check, the result is `Unverified`.
-The `Version` field stays empty until the worker checks the installed version.
+Each target runs one client at a time. Both clients normally share a Bash session on Linux, WSL or SSH.
+The Bash session holds a lock across writes. Windows uses a per-user file lock under `%LOCALAPPDATA%/Vtilities`.
+A detached helper can continue after the native client exits and closes both output streams.
 
-## Read the table
+Only client output can supply a version or signal a missing client. The CLI keeps the reported version across later warnings.
+It rejects text lines over 64 KiB. Bash drops NUL bytes before it forwards text.
+A lost reply or oversized update record triggers a version read. Only SSH reads can retry.
+The CLI never repeats an update or installation.
 
-The table shows one row per machine and one column per selected client.
-During an update the arrow points to the version that the installer reports. A question mark means the target version is unknown.
-The bar estimates progress from the stages of each operation. Once all jobs finish, it reaches 100%. This includes failed jobs.
+## Cancel a run
 
-| Result | Meaning |
+Press Ctrl+C to stop new work and close active sessions. Linux also handles SIGTERM and SIGHUP.
+Completed results remain visible. Unstarted work and interrupted reads show `Cancelled`.
+A write interrupted before verification shows `Unverified` with an empty final version.
+A remote installer can outlive a closed connection. Run `vtilities-ai versions --target Server` before another update.
+
+## Results
+
+The table shows one row per target, one column per client and one progress bar.
+A question mark means the version is unknown. Use `--plain` to disable live output or set `NO_COLOR` to disable color.
+Use `--verbose` for diagnostic output. Review logs before sharing them.
+
+`--json` writes one array to stdout in configuration order. Progress and diagnostics go to stderr.
+Each entry contains `target`, `tool`, `before`, `version`, `status` and `message`. An unavailable version is an empty string.
+
+| Exit | Meaning |
 | --- | --- |
-| OK | The command read the version. |
-| Updated or Installed | The command confirmed a different version or a new installation. |
-| Unchanged | The installed version stayed the same. |
-| Skipped | The command had no approval to make a change. |
-| Missing | The selected client is absent. |
-| Unverified | The update ran or the connection closed. The final state is uncertain. |
-| Failed | A client or connection failed. |
+| 0 | All results are OK, Updated, Installed, Unchanged or Skipped. |
+| 1 | At least one client is Missing or Failed, or the CLI cannot write the results. |
+| 2 | Invalid arguments, invalid configuration or missing approval for an unattended write. |
+| 3 | At least one write is Unverified. Check the version before any new write. |
+| 130 | The user declined the plan or interrupted the run. Inspect individual results for Unverified writes. |
 
-For an uncertain result, run `./ai-version.ps1 -Target Server` before another update.
-The toolkit never restarts a session. Restart an open client to use its new version.
-Use `-Plain` for plain text and `-Verbose` for diagnostic output. Review logs before you share them.
-`-PassThru` returns objects with Target, Tool, Before, Version, Status and Message.
-The exit code is 1 for a missing client, a failure or an uncertain result. Otherwise it is 0.
+Cancellation takes precedence over other results. An uncertain write takes precedence over an ordinary failure.

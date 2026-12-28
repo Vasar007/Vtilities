@@ -3,9 +3,129 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::time::Duration;
 
+fn wait_for(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(std::time::Instant::now() < deadline, "Fixture timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+fn detach_pipes() -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+
+    // Redirecting the helper's stdio alone leaves inherited copies of the pipes open.
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for pipe in [io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
+        // SAFETY: the single-threaded fixture owns both live standard handles.
+        if unsafe { SetHandleInformation(pipe, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn native(exe: &std::path::Path, command: &str) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let name = exe.file_stem().unwrap().to_str().unwrap();
+    let root = std::path::PathBuf::from(env::var_os("USERPROFILE").unwrap()).join(".local/bin");
+    let file = |suffix: &str| root.join(format!("{name}.{suffix}"));
+    let state = file("state");
+    assert_eq!(env::var("CODEX_NON_INTERACTIVE").unwrap(), "1");
+    match command {
+        "helper" => wait_for(&file("release")),
+        "--version" => {
+            writeln!(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(file("reads"))?,
+                "version"
+            )?;
+            if file("slow").exists() {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            if file("disappear").exists() || file("broken").exists() {
+                fs::rename(exe, exe.with_extension("offline"))?;
+                if file("broken").exists() {
+                    fs::write(exe, "Invalid executable")?;
+                }
+            }
+            let version = if state.exists() {
+                fs::read_to_string(state)?
+            } else {
+                "1.0.0".to_owned()
+            };
+            if file("progress").exists() {
+                print!("Checking...\rcodex-cli 1.2.3-beta.1+build\r");
+            } else if name == "codex" {
+                println!("codex-cli {}", version.trim());
+            } else {
+                println!("{} (Claude Code)", version.trim());
+            }
+        }
+        "update" => {
+            assert_eq!(env::var("OS").unwrap(), "Windows_NT");
+            writeln!(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(file("calls"))?,
+                "update"
+            )?;
+            if file("hold").exists() {
+                wait_for(&file("release"));
+            }
+            if file("background").exists() {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                detach_pipes()?;
+                let helper = Command::new(exe)
+                    .arg("helper")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                fs::write(file("pid"), helper.id().to_string())?;
+            }
+            if file("fail").exists() {
+                eprintln!("\x1b[31mDownload\x7f\u{84} failed.\x1b[0m");
+                std::process::exit(7);
+            }
+            println!("Connecting to 10.0.0.1");
+            if file("beta").exists() {
+                println!("Updating to 1.0.1-beta.1...");
+                fs::write(state, "1.0.1-beta.1")?;
+            } else {
+                if name == "codex" {
+                    eprintln!("==> Resolved version: 1.0.1");
+                } else {
+                    println!("Updating from 1.0.0 to 1.0.1");
+                }
+                fs::write(state, "1.0.1")?;
+            }
+        }
+        _ => panic!("Unexpected client argument {command}"),
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let exe = env::current_exe()?;
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(windows)]
+    if exe.ends_with("codex.exe") || exe.ends_with("claude.exe") {
+        assert_eq!(args.len(), 1);
+        return native(&exe, &args[0]);
+    }
     let wsl = exe.ends_with("wsl.exe");
     if wsl {
         assert_eq!(&args[..5], ["--cd", "~", "-e", "bash", "-c"]);
@@ -27,11 +147,7 @@ fn main() -> io::Result<()> {
     if mode == "parallel" {
         fs::write(shared.join(if wsl { "wsl-ready" } else { "ssh-ready" }), "")?;
         let peer = shared.join(if wsl { "ssh-ready" } else { "wsl-ready" });
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !peer.exists() {
-            assert!(std::time::Instant::now() < deadline, "No overlap");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for(&peer);
     } else if mode == "sequential" {
         if wsl {
             assert!(shared.join("ssh-done").exists(), "Overlapping jobs");
