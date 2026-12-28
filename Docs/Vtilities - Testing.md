@@ -23,6 +23,10 @@ It runs the analyzer before Pester. To investigate a client issue, run the focus
 ```
 
 Tests use temporary files, fake clients and generated video.
+The [video tests](../Tests/Video.Tests.ps1) need FFmpeg with libx264, libx265 and AAC.
+They compare audio packet hashes with ffprobe and test the MP4 index and HEVC tag.
+A progress callback creates a competing file before the command publishes the result.
+On Linux a local FFmpeg substitute also simulates an empty result and a missing encoder.
 The Linux transport test drops a reply after an update. It verifies that the next request only reads the version.
 Do not use a real host or an account token in a test.
 

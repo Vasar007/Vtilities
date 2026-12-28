@@ -176,7 +176,11 @@ function Invoke-FileOutput {
     try {
         & $WriteFile $temp
         if ((Get-Item -LiteralPath $temp -Force).Length -eq 0) { throw "The output file is empty: $Destination." }
-        [IO.File]::Move($temp, $Destination)
+        try {
+            [IO.File]::Move($temp, $Destination)
+        } catch [IO.IOException] {
+            throw "Cannot save $Destination. $($_.Exception.Message)"
+        }
     } finally {
         try {
             [IO.File]::Delete($temp)

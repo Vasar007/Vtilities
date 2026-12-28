@@ -42,7 +42,11 @@ function Get-FfmpegVideoEncoder {
 function Test-FfmpegVideoEncoder {
     param([bool]$EnableLogging, [Parameter(Mandatory)][string]$Encoder)
     Write-HostIf $EnableLogging "Look for $Encoder in FFmpeg."
-    $lines = Invoke-ToolkitProcess 'ffmpeg' @('-hide_banner', '-encoders')
+    try {
+        $lines = Invoke-ToolkitProcess 'ffmpeg' @('-hide_banner', '-encoders')
+    } catch [System.Management.Automation.CommandNotFoundException] {
+        throw 'Cannot find ffmpeg on PATH.'
+    }
     if (!($lines -match "^\s*V\S*\s+$([regex]::Escape($Encoder))\s")) {
         throw "FFmpeg does not list $Encoder. Install an FFmpeg build with this encoder or choose another encoder."
     }
@@ -50,15 +54,19 @@ function Test-FfmpegVideoEncoder {
 }
 
 function Invoke-VideoOutput {
-    param([string]$InputFile, [string]$OutputFile, [string[]]$Options, [bool]$EnableLogging)
+    param([string]$InputFile, [string]$OutputFile, [string]$Encoder, [string[]]$Options, [bool]$EnableLogging)
     Write-HostIf $EnableLogging "Convert $InputFile to $OutputFile."
+    $arguments = @('-nostdin', '-n', '-loglevel', 'error', '-xerror', '-abort_on', 'empty_output_stream',
+        '-nostats', '-progress', 'pipe:1', '-i', $InputFile, '-map', '0:V:0', '-c:v', $Encoder) + $Options
+    if ([IO.Path]::GetExtension($OutputFile) -eq '.mp4') {
+        $arguments += '-movflags', '+faststart'
+        if ($Encoder -in 'libx265', 'hevc_nvenc') { $arguments += '-tag:v', 'hvc1' }
+    }
     Invoke-FileOutput $OutputFile {
         param($Temp)
-        $arguments = @('-nostdin', '-n', '-loglevel', 'error', '-xerror', '-nostats',
-            '-progress', 'pipe:1', '-i', $InputFile) + $Options + $Temp
         $activity = "Encode $([IO.Path]::GetFileName($InputFile))"
         try {
-            Invoke-ToolkitProcess -Program 'ffmpeg' -Arguments $arguments -OnOutput {
+            Invoke-ToolkitProcess -Program 'ffmpeg' -Arguments ($arguments + $Temp) -OnOutput {
                 param($Line)
                 if ($Line -match '^out_time=(\d+:\d+:\d+)') {
                     Write-Progress -Id 1 -Activity $activity -Status "Encoded $($Matches[1])"
@@ -94,13 +102,13 @@ function Compress-Video {
     $encoder = Get-FfmpegVideoEncoder $EnableLogging $UseH264 $UseCpu
     if (!$PSCmdlet.ShouldProcess($destination, "Compress $source with $encoder at $Bitrate")) { return }
     $null = Test-FfmpegVideoEncoder $EnableLogging $encoder
-    $options = @('-map', '0:v:0', '-c:v', $encoder, '-b:v', $Bitrate)
+    $options = @('-b:v', $Bitrate)
     if ($MergeAudioTracks) {
         $options += '-filter_complex', '[0:a:0][0:a:1]amix=inputs=2:duration=longest[mix]', '-map', '[mix]', '-c:a', 'aac'
     } else {
         $options += '-map', '0:a?', '-c:a', 'copy'
     }
-    Invoke-VideoOutput $source $destination $options $EnableLogging
+    Invoke-VideoOutput $source $destination $encoder $options $EnableLogging
 }
 
 function Convert-VideoFolder {
@@ -122,12 +130,15 @@ function Convert-VideoFolder {
     }
 
     $extensions = Get-ValidVideoFileExtension
-    $files = @(Get-ChildItem -LiteralPath $source -File | Where-Object Extension -In $extensions)
+    # Get-ChildItem can omit unreadable names on Linux. Keep them for the failure report.
+    $files = @([IO.DirectoryInfo]::new($source).EnumerateFiles() | Where-Object {
+        $_.Extension -in $extensions -and (!$_.Exists -or !($_.Attributes -band [IO.FileAttributes]::Hidden))
+    } | Sort-Object Name)
     if (!$files.Count) { Write-Warning "No video files in $source."; return }
     $encoder = Get-FfmpegVideoEncoder $EnableLogging $UseH264 $UseCpu
     $format = if ($UseCpu -or $UseH264) { 'yuv420p' } else { 'p010le' }
-    $options = @('-map', '0:v:0', '-map', '0:a?', '-vf', "scale=${Resolution}:flags=lanczos,setsar=1",
-        '-c:v', $encoder, '-c:a', 'copy', '-pix_fmt', $format)
+    $options = @('-map', '0:a?', '-vf', "scale=${Resolution}:flags=lanczos,setsar=1",
+        '-c:a', 'copy', '-pix_fmt', $format)
     if ($UseCpu) {
         $options += '-crf', '16', '-preset', 'veryslow'
         if ($UseH264) {
@@ -145,6 +156,10 @@ function Convert-VideoFolder {
     try {
         for ($i = 0; $i -lt $files.Count; $i++) {
             $file = $files[$i]
+            if (!$file.Exists) {
+                $failures.Add("$($file.Name): Cannot read the input file. Check its name and permissions.")
+                continue
+            }
             $destination = Join-Path $target "Resized $($file.Name)"
             if (Test-Path -LiteralPath $destination -PathType Leaf) {
                 Write-Warning "Skipped existing output: $destination."
@@ -157,7 +172,7 @@ function Convert-VideoFolder {
             }
             Write-Progress -Activity 'Resize videos' -Status $file.Name -PercentComplete (100 * $i / $files.Count)
             try {
-                Invoke-VideoOutput $file.FullName $destination $options $EnableLogging
+                Invoke-VideoOutput $file.FullName $destination $encoder $options $EnableLogging
             } catch {
                 $failures.Add("$($file.Name): $($_.Exception.Message)")
             }
