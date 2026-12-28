@@ -156,6 +156,7 @@ fn confirm(plan: &cli::Plan) -> Result<bool, String> {
 
 fn run(plan: cli::Plan) -> u8 {
     let mut display = display::Display::new(plan.json, plan.plain, plan.verbose);
+    let diagnostics = display::Diagnostics::new();
     let mut rows = Vec::new();
     let mut tasks = Vec::new();
     for site in &plan.sites {
@@ -197,12 +198,7 @@ fn run(plan: cli::Plan) -> u8 {
                 writing[index] = true;
             }
             if plan.verbose && !detail.is_empty() {
-                let _ = writeln!(
-                    io::stderr(),
-                    "{} / {}\n{detail}",
-                    row.target,
-                    row.tool.name()
-                );
+                diagnostics.log(format!("{} / {}\n{detail}", row.target, row.tool.name()));
             }
             rows[index] = row;
             if live && display.progress(&rows).is_err() {
@@ -240,8 +236,19 @@ fn run(plan: cli::Plan) -> u8 {
     }
     let output = display.finish(&rows);
     if let Err(ref error) = output {
-        let _ = writeln!(io::stderr(), "Cannot write results: {error}");
+        diagnostics.log(format!("Cannot write results: {error}"));
     }
+    if !plan.json {
+        for row in rows.iter().filter(|row| !row.message.is_empty()) {
+            diagnostics.log(format!(
+                "{} / {} - {}",
+                row.target,
+                row.tool.name(),
+                row.message
+            ));
+        }
+    }
+    diagnostics.finish();
     if cancelled() {
         130
     } else if rows.iter().any(|r| r.status == Status::Unverified) {
@@ -260,12 +267,34 @@ fn run(plan: cli::Plan) -> u8 {
     }
 }
 
+fn install_signals() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let hup = {
+        let mut old = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: query only, with storage for one action. No worker threads exist yet.
+        if unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), old.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        // SAFETY: sigaction initialized old on success.
+        unsafe { old.assume_init() }
+    };
+    ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Release))
+        .map_err(|e| format!("Cannot install cancellation handler: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if hup.sa_sigaction == libc::SIG_IGN {
+        // SAFETY: restore the inherited ignore disposition of a nohup invocation.
+        if unsafe { libc::sigaction(libc::SIGHUP, &hup, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+    }
+    Ok(())
+}
+
 fn start() -> Result<u8, String> {
     let plan = cli::parse()?;
     #[cfg(windows)]
     session::isolate_stdio().map_err(|e| format!("Cannot isolate standard handles: {e}"))?;
-    ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Release))
-        .map_err(|e| format!("Cannot install cancellation handler: {e}"))?;
+    install_signals()?;
     if !confirm(&plan)? {
         return Ok(130);
     }

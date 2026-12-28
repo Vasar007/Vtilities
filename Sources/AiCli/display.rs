@@ -1,6 +1,38 @@
 use crate::{Client, Row, Status};
 use std::io::{self, IsTerminal, Write};
+use std::{sync::mpsc, thread, time::Duration};
 use terminal_size::{Height, Width, terminal_size_of};
+
+// A caller can read stdout first and leave a full stderr pipe behind.
+pub struct Diagnostics {
+    send: mpsc::SyncSender<String>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Diagnostics {
+    pub fn new() -> Self {
+        let (send, messages) = mpsc::sync_channel::<String>(64);
+        let (finished, done) = mpsc::channel();
+        thread::spawn(move || {
+            for message in messages {
+                if writeln!(io::stderr(), "{message}").is_err() {
+                    break;
+                }
+            }
+            let _ = finished.send(());
+        });
+        Self { send, done }
+    }
+
+    pub fn log(&self, message: String) {
+        let _ = self.send.try_send(message);
+    }
+
+    pub fn finish(self) {
+        drop(self.send);
+        let _ = self.done.recv_timeout(Duration::from_millis(250));
+    }
+}
 
 pub struct Display {
     json: bool,
@@ -17,7 +49,11 @@ impl Display {
         Self {
             json,
             plain: !terminal || !io::stdout().is_terminal(),
-            live: terminal && !verbose && io::stderr().is_terminal(),
+            live: terminal
+                && !verbose
+                && !json
+                && io::stdout().is_terminal()
+                && io::stderr().is_terminal(),
             color: terminal && std::env::var_os("NO_COLOR").is_none(),
             height: 0,
             percent: 0,
@@ -63,10 +99,18 @@ impl Display {
     }
 
     pub fn finish(&mut self, rows: &[Row]) -> io::Result<()> {
-        self.clear(&mut io::stderr().lock())?;
-        let mut out = io::stdout().lock();
+        self.finish_to(rows, &mut io::stderr(), &mut io::stdout().lock())
+    }
+
+    fn finish_to(
+        &mut self,
+        rows: &[Row],
+        err: &mut impl Write,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let _ = self.clear(err);
         if self.json {
-            serde_json::to_writer(&mut out, rows)?;
+            serde_json::to_writer(&mut *out, rows)?;
             writeln!(out)?;
         } else {
             let width = terminal_size_of(io::stdout())
@@ -75,19 +119,7 @@ impl Display {
                 writeln!(out, "{line}")?;
             }
         }
-        out.flush()?;
-        if !self.json {
-            for row in rows.iter().filter(|row| !row.message.is_empty()) {
-                writeln!(
-                    io::stderr(),
-                    "{} / {} - {}",
-                    row.target,
-                    row.tool.name(),
-                    row.message
-                )?;
-            }
-        }
-        Ok(())
+        out.flush()
     }
 }
 
@@ -296,6 +328,16 @@ mod tests {
         rows[0].status = Status::Unverified;
         rows[1].status = Status::Updated;
         assert_eq!(percent(&rows), 100);
+    }
+
+    #[test]
+    fn losing_the_progress_stream_does_not_discard_results() {
+        let mut display = Display::new(true, false, false);
+        display.height = 1;
+        let mut out = Vec::new();
+        let mut broken = &mut [][..];
+        display.finish_to(&[], &mut broken, &mut out).unwrap();
+        assert_eq!(out, b"[]\n");
     }
 
     #[test]

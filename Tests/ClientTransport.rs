@@ -84,6 +84,11 @@ fn native(exe: &std::path::Path, command: &str) -> io::Result<()> {
             if file("hold").exists() {
                 wait_for(&file("release"));
             }
+            if file("verbose").exists() {
+                for _ in 0..32 {
+                    println!("{}", "x".repeat(1024));
+                }
+            }
             if file("background").exists() {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 detach_pipes()?;

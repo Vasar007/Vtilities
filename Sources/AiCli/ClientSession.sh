@@ -13,9 +13,14 @@ install_codex() (
     umask 077
     installer=$(mktemp) || exit 1
     trap 'rm -f -- "$installer"' EXIT
+    # Keep separate read and write offsets and leave no download behind on cancellation.
+    exec 7<"$installer" 8>"$installer" || exit 1
+    rm -f -- "$installer" || exit 1
+    trap - EXIT
     curl -fsSL --proto "=https" --proto-redir "=https" --max-time 90 \
-        https://chatgpt.com/codex/install.sh -o "$installer" || exit 1
-    CODEX_INSTALL_DIR="$HOME/.local/bin" sh "$installer"
+        https://chatgpt.com/codex/install.sh >&8 || exit 1
+    exec 8>&-
+    CODEX_INSTALL_DIR="$HOME/.local/bin" sh /dev/fd/7
 )
 
 has_other_copy() {

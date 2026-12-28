@@ -43,6 +43,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg musl-tools
           rustup target add x86_64-unknown-linux-musl
       - name: Check the Rust CLI
+        shell: bash
         run: |
           cargo fmt --manifest-path Sources/AiCli/Cargo.toml --check
           rustfmt --edition 2024 --check Tests/ClientTransport.rs

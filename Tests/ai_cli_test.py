@@ -70,7 +70,10 @@ class StandaloneCli(unittest.TestCase):
 if [[ $1 == --version ]]; then echo version >> "$0.reads"; fi
 if [[ $1 == update ]]; then
     echo update >> "$0.calls"
-    if [[ -e $0.hold ]]; then sleep 30; fi
+    if [[ -f $0.verbose ]]; then
+        for ((i=0;i<32;i++)); do printf '%1024s\\n' x; done
+    fi
+    while [[ -e $0.hold ]]; do sleep 0.1; done
     echo 1.0.1 > "$0.state"
 fi
 version=1.0.0
@@ -81,14 +84,16 @@ if [[ $0 == */codex ]]; then echo "codex-cli $version"; else echo "$version (Cla
                 )
                 script.chmod(0o700)
 
-    def start(self):
+    def start(self, *extra, command=("update",), nohup=False):
         proc = subprocess.Popen(
-            [self.cli, "update", "--yes", "--json", "--timeout", "20"],
+            (["nohup"] if nohup else [])
+            + [self.cli, *command, "--yes", "--json", "--timeout", "20", *extra],
             cwd=self.cli.parent,
             env=self.env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            pipesize=4096,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
             start_new_session=not WINDOWS,
         )
@@ -103,9 +108,9 @@ if [[ $0 == */codex ]]; then echo "codex-cli $version"; else echo "$version (Cla
         proc.stdout.close()
         proc.stderr.close()
 
-    def hold(self, tool):
+    def hold(self, tool, *extra, **options):
         (self.bin / f"{tool}.hold").touch()
-        proc = self.start()
+        proc = self.start(*extra, **options)
         deadline = time.monotonic() + 10
         while not (self.bin / f"{tool}.calls").exists():
             if proc.poll() is not None:
@@ -141,6 +146,54 @@ if [[ $0 == */codex ]]; then echo "codex-cli $version"; else echo "$version (Cla
         self.assertEqual([r["status"] for r in rows], ["Updated", "Unverified"])
         self.assertEqual(rows[0]["version"], "1.0.1")
         self.assertFalse(rows[1]["version"])
+
+    def test_unread_diagnostics_do_not_block_cancellation_or_json(self):
+        (self.bin / "claude.verbose").touch()
+        proc = self.hold("codex", "--verbose")
+        proc.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
+        self.assertEqual(proc.wait(timeout=5), 130)
+        rows = json.loads(proc.stdout.read())
+        self.assertEqual([r["status"] for r in rows], ["Updated", "Unverified"])
+
+    @unittest.skipIf(WINDOWS, "Linux signal handling")
+    def test_hangup_respects_nohup(self):
+        proc = self.hold("claude", nohup=True)
+        proc.send_signal(signal.SIGHUP)
+        (self.bin / "claude.hold").unlink()
+        out, err = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual([r["status"] for r in json.loads(out)], ["Updated", "Updated"])
+
+    @unittest.skipIf(WINDOWS, "Linux signal handling")
+    def test_hangup_cancels_the_run(self):
+        proc = self.hold("claude")
+        proc.send_signal(signal.SIGHUP)
+        out, err = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertEqual(json.loads(out)[0]["status"], "Unverified")
+
+    @unittest.skipIf(WINDOWS, "Linux installer")
+    def test_termination_leaves_no_download_or_installed_client(self):
+        (self.bin / "codex").unlink()
+        tmp = self.home / "temp"
+        tmp.mkdir()
+        self.env["TMPDIR"] = str(tmp)
+        curl = self.bin / "curl"
+        curl.write_text(
+            '#!/bin/bash\necho "exit 1"\necho download >> "$HOME/.local/bin/codex.calls"\nsleep 30\n',
+            encoding="utf-8",
+        )
+        curl.chmod(0o700)
+        proc = self.hold("codex", command=("install", "codex"))
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertEqual(json.loads(out)[0]["status"], "Unverified")
+        self.assertFalse((self.bin / "codex").exists())
+        self.assertEqual(list(tmp.iterdir()), [])
+        self.assertEqual(
+            (self.bin / "codex.calls").read_text().splitlines(), ["download"]
+        )
 
     @unittest.skipUnless(WINDOWS, "Windows job object")
     def test_killing_cli_stops_active_native_writer(self):

@@ -182,6 +182,7 @@ Describe 'Standalone client commands' {
             $row = Invoke-TestCli @('update','--config',$config,'--target','R','--tool','codex','--timeout','2','--yes') $code
             $row.status | Should -Be $status
             if ($mode -eq 'long-error') { $row.message.Length | Should -Be 1024 }
+            if ($mode -eq 'slow') { $row.message | Should -Match 'timed out' }
             if ($mode -eq 'oversize') { $row.message | Should -Match 'too long' }
             if ($mode -eq 'prerelease') { $row.message | Should -Match '1\.2\.0-beta\.1' }
             (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be $calls
@@ -398,9 +399,9 @@ Describe 'Standalone client commands' {
         $curl = @'
 #!/usr/bin/env bash
 set -eu
-[[ ${@: -2:1} == -o ]]
+[[ ${!#} == https://chatgpt.com/codex/install.sh ]]
 echo download >>"$HOME/calls"
-cat >"${!#}" <<'INSTALL'
+cat <<'INSTALL'
 set -eu
 [ "$CODEX_INSTALL_DIR" = "$HOME/.local/bin" ]
 printf '#!/bin/sh\necho codex-cli 1.0.1\n' >"$CODEX_INSTALL_DIR/codex"

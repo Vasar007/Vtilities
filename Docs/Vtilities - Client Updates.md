@@ -49,9 +49,10 @@ The CLI never repeats an update or installation.
 ## Cancel a run
 
 Press Ctrl+C to stop new work and close active sessions. Linux also handles SIGTERM and SIGHUP.
+If the parent ignores SIGHUP, as with `nohup`, the CLI keeps that setting.
 Completed results remain visible. Unstarted work and interrupted reads show `Cancelled`.
 A write interrupted before verification shows `Unverified` with an empty final version.
-A remote installer can outlive a closed connection. Run `vtilities-ai versions --target Server` before another update.
+A remote installer can stop partway or outlive a closed connection. Run `vtilities-ai versions --target Server` before another update.
 
 ## Results
 
@@ -59,7 +60,8 @@ The table shows one row per target, one column per client and one progress bar.
 A question mark means the version is unknown. Use `--plain` to disable live output or set `NO_COLOR` to disable color.
 Use `--verbose` for diagnostic output. Review logs before sharing them.
 
-`--json` writes one array to stdout in configuration order. Progress and diagnostics go to stderr.
+`--json` disables the live table and writes one array to stdout in configuration order. Diagnostics go to stderr.
+If the caller stops reading stderr, the CLI can drop diagnostic lines to finish the run.
 Each entry contains `target`, `tool`, `before`, `version`, `status` and `message`. An unavailable version is an empty string.
 
 | Exit | Meaning |

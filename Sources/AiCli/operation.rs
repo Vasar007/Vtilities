@@ -177,8 +177,8 @@ impl Operation<'_> {
             Status::Installed
         } else if !self.before.eq_ignore_ascii_case(&version) {
             Status::Updated
-        } else if interruption.is_some() {
-            return Err("The connection closed before the update result arrived.".into());
+        } else if let Some(error) = interruption {
+            return Err(output::diagnostic(&error.to_string()));
         } else {
             Status::Unchanged
         };
