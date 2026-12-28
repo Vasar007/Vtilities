@@ -56,7 +56,9 @@ fn stage(job: &Job, input: &Path, target: &Path) -> Result<()> {
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(format!("The output file is empty: {}.", target.display()).into());
         }
-        temp.persist_noclobber(target)?;
+        // The error owns the temporary file. Release it before removing its directory.
+        temp.persist_noclobber(target)
+            .map_err(|error| format!("Cannot save {}. {}", target.display(), error.error))?;
         Ok(())
     })();
     if let Err(error) = fs::remove_dir(&folder) {

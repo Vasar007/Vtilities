@@ -16,8 +16,10 @@ Describe 'Video file selection' {
         Test-Path -LiteralPath (Join-Path $TestDrive 'Converted') | Should -BeFalse
     }
 
-    It 'rejects odd frame dimensions before it invokes FFmpeg' {
-        { Convert-VideoFolder $TestDrive -Resolution 641:480 } | Should -Throw '*even width*'
+    It 'rejects invalid frame dimensions before it invokes FFmpeg' {
+        foreach ($size in '641:480', '640:481', '0:480', '64:48,x') {
+            { Convert-VideoFolder $TestDrive -Resolution $size } | Should -Throw '*even width*'
+        }
     }
 
     It 'previews without FFmpeg and fails before creating a folder on a real run' {
@@ -49,14 +51,7 @@ if [ "$2" = "-encoders" ]; then
     exit 0
 fi
 for last do :; done
-case "$last" in
-    *.mp4) : > "$last" ;;
-    *.mkv)
-        printf original > "$(dirname "$last")/../race.mkv"
-        printf new > "$last"
-        ;;
-    *) exit 1 ;;
-esac
+: > "$last"
 '@ | Set-Content -LiteralPath $bin
         & chmod +x $bin
         $source = Join-Path $TestDrive 'in.mp4'
@@ -81,11 +76,6 @@ esac
         Get-ChildItem -LiteralPath $TestDrive -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
     }
 
-    It 'keeps a file that appears during conversion' {
-        { Compress-Video $source 'race.mkv' -UseH264 } | Should -Throw
-        Get-Content -LiteralPath "$TestDrive/race.mkv" -Raw | Should -BeExactly 'original'
-        Get-ChildItem -LiteralPath $TestDrive -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
-    }
 }
 
 Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -or !(Get-Command ffprobe -ErrorAction Ignore)) {
@@ -103,6 +93,8 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
         $converted = Join-Path $folder 'Converted/Resized тест $(1+2).mp4'
         $size = & ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of 'csv=p=0:s=x' $converted
         $size | Should -BeExactly '64x48'
+        & ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 $converted |
+            Should -BeExactly 'yuv420p'
         (Get-ChildItem -LiteralPath (Join-Path $folder 'Converted')).Count | Should -Be 1
     }
 
@@ -148,9 +140,9 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
         Compress-Video $audio 'copy.mkv' 500k -UseCpu -UseH264
         $probe = @('-v', 'error', '-select_streams', 'a', '-show_packets', '-show_data_hash', 'sha256',
             '-show_entries', 'packet=stream_index,data_hash', '-of', 'csv=p=0')
-        $packets = & ffprobe @probe $audio
+        $packets = & ffprobe @probe $audio | Sort-Object -Stable -Property { $_.Split(',')[0] }
         $packets.Count | Should -BeGreaterThan 0
-        (& ffprobe @probe "$TestDrive/copy.mkv") | Should -BeExactly $packets
+        (& ffprobe @probe "$TestDrive/copy.mkv" | Sort-Object -Stable -Property { $_.Split(',')[0] }) | Should -BeExactly $packets
 
         Compress-Video $audio 'mix.mp4' -UseCpu -UseH264 -MergeAudioTracks
         $streams = & ffprobe -v error -select_streams a -show_entries stream=codec_name,duration -of json "$TestDrive/mix.mp4" |
@@ -178,8 +170,29 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
             Pop-Location
         }
         $output = Join-Path $TestDrive 'out [1]/Resized source.MP4'
-        & ffprobe -v error -select_streams v -show_entries stream=codec_name -of csv=p=0 $output |
-            Should -BeExactly 'hevc'
+        & ffprobe -v error -select_streams v -show_entries stream=codec_name,pix_fmt -of csv=p=0 $output |
+            Should -BeExactly 'hevc,yuv420p'
+    }
+
+    It 'passes the requested bitrate to the encoder' {
+        $moving = Join-Path $TestDrive 'motion.mp4'
+        & ffmpeg -nostdin -loglevel error -f lavfi -i 'testsrc2=size=320x240:rate=15:duration=2' -c:v libx264 $moving
+        if ($LASTEXITCODE) { throw 'Cannot create the motion fixture.' }
+        Compress-Video $moving 'low.mp4' 100k -UseCpu -UseH264
+        Compress-Video $moving 'high.mp4' 1M -UseCpu -UseH264
+        (Get-Item -LiteralPath "$TestDrive/high.mp4").Length | Should -BeGreaterThan (Get-Item -LiteralPath "$TestDrive/low.mp4").Length
+    }
+
+    It 'preserves a file that appears while FFmpeg runs and removes staging' {
+        $competing = Join-Path $TestDrive 'race.mp4'
+        Mock Write-Progress -ModuleName Vtilities {
+            if (!$Completed -and ![IO.File]::Exists($competing)) {
+                [IO.File]::WriteAllText($competing, 'original')
+            }
+        }
+        { Compress-Video $clip $competing -UseH264 -UseCpu } | Should -Throw '*race.mp4*'
+        Get-Content -LiteralPath $competing -Raw | Should -BeExactly 'original'
+        Get-ChildItem -LiteralPath $TestDrive -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
     }
 
     It 'does not publish or leave a temporary file when progress stops the command' {
