@@ -99,6 +99,10 @@ Describe 'Client commands with Windows transport fixtures' -Skip:(!$IsWindows) {
     }
 
     It 'handles the SSH fixture case <mode>' -ForEach @(
+        @{ mode='long-error'; status='Failed'; code=1; calls='connect,codex version' }
+        @{ mode='oversize'; status='Failed'; code=1; calls='connect,codex version' }
+        @{ mode='oversize-write'; status='Unverified'; code=1; calls='connect,codex version,codex update,connect,codex version' }
+        @{ mode='prerelease'; status='Unverified'; code=1; calls='connect,codex version,codex update,codex version' }
         @{ mode='denied'; status='Failed'; code=1; calls='connect,codex version' }
         @{ mode='retry'; status='Updated'; code=0; calls='connect,codex version,connect,codex version,codex update,codex version' }
         @{ mode='drop'; status='Updated'; code=0; calls='connect,codex version,codex update,connect,codex version' }
@@ -110,6 +114,9 @@ Describe 'Client commands with Windows transport fixtures' -Skip:(!$IsWindows) {
         $row = & "$root/ai-update.ps1" -ConfigPath $config -Target R -Tool codex -TimeoutSeconds 2 -PassThru
         $LASTEXITCODE | Should -Be $code
         $row.Status | Should -Be $status
+        if ($mode -eq 'long-error') { $row.Message.Length | Should -Be 1024 }
+        if ($mode -eq 'oversize') { $row.Message | Should -Match 'too long' }
+        if ($mode -eq 'prerelease') { $row.Message | Should -Match '1\.2\.0-beta\.1' }
         (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be $calls
     }
 

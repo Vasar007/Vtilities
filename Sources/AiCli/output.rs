@@ -28,6 +28,10 @@ pub fn clean(line: &str) -> String {
     CONTROL.replace_all(line, "").into_owned()
 }
 
+pub fn diagnostic(line: &str) -> String {
+    line.chars().take(1024).collect()
+}
+
 #[derive(Default)]
 pub struct Output(Vec<String>);
 
@@ -40,11 +44,15 @@ impl Output {
         if self.0.len() == 32 {
             self.0.remove(0);
         }
-        self.0.push(line.chars().take(1024).collect());
+        self.0.push(line.to_owned());
     }
 
     pub fn detail(&self) -> String {
-        self.0.join("\n")
+        self.0
+            .iter()
+            .map(|line| diagnostic(line))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn version(&self, client: Client) -> Result<String, String> {

@@ -44,6 +44,17 @@ fn main() -> io::Result<()> {
         let request = line?;
         writeln!(log, "{request}")?;
         match request.as_str() {
+            "codex version" if mode == "long-error" => {
+                eprintln!("Permission denied {}", "x".repeat(4096));
+                return Ok(());
+            }
+            "codex version" if mode == "oversize" => {
+                print!("L:codex-cli 1.0.0{}", " ".repeat(128 * 1024));
+                return Ok(());
+            }
+            "codex version" if mode == "prerelease" && changed.exists() => {
+                println!("L:{}codex-cli 1.2.0-beta.1", " ".repeat(1009));
+            }
             "codex version" if mode == "denied" => {
                 eprintln!("Permission denied");
                 return Ok(());
@@ -62,7 +73,11 @@ fn main() -> io::Result<()> {
                     std::thread::sleep(Duration::from_secs(30));
                 }
                 fs::write(&changed, "")?;
-                if mode == "mismatch" {
+                if mode == "oversize-write" {
+                    print!("L:{}", "x".repeat(128 * 1024));
+                    return Ok(());
+                }
+                if mode == "mismatch" || mode == "prerelease" {
                     println!("L:{}Resolved version: 1.2.0", " ".repeat(1010));
                 }
                 if mode == "drop" || mode == "install" {

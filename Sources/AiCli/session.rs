@@ -1,4 +1,7 @@
-use crate::{Client, Kind, Request, output::clean};
+use crate::{
+    Client, Kind, Request,
+    output::{clean, diagnostic},
+};
 use process_wrap::std::{ChildWrapper, CommandWrap};
 use regex::Regex;
 use std::{
@@ -116,6 +119,7 @@ fn shell(site: &Request) -> io::Result<Command> {
 }
 
 type Line = io::Result<(bool, String)>;
+const MAX_LINE_BYTES: usize = 64 * 1024;
 
 fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, tx: SyncSender<Line>) {
     thread::spawn(move || {
@@ -132,6 +136,13 @@ fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, tx: SyncSender<Line
             // Native progress can end in CR alone.
             let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
             let count = end.unwrap_or(bytes.len());
+            if line.len() + count > MAX_LINE_BYTES {
+                let _ = tx.send(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The client output line is too long.",
+                )));
+                return;
+            }
             line.extend_from_slice(&bytes[..count]);
             if (end.is_some() || bytes.is_empty()) && !line.is_empty() {
                 let text = String::from_utf8_lossy(&line).into_owned();
@@ -232,7 +243,7 @@ impl Session {
             let data = clean(data);
             if !data.trim().is_empty() {
                 if !site.native() && stderr {
-                    reason.clone_from(&data);
+                    reason = diagnostic(&data);
                 }
                 emit(&data);
             }

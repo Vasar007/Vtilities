@@ -129,6 +129,7 @@ impl Operation<'_> {
                     let reason = error.to_string();
                     let lower = reason.to_lowercase();
                     if self.site.kind != Kind::Ssh
+                        || error.kind() == io::ErrorKind::InvalidData
                         || retries == 2
                         || [
                             "permission denied",
@@ -149,8 +150,16 @@ impl Operation<'_> {
         }
     }
 
-    fn verify(&mut self, interrupted: bool) -> Result<(&'static str, String), String> {
+    fn verify(
+        &mut self,
+        interruption: Option<io::Error>,
+    ) -> Result<(&'static str, String), String> {
         let version = self.version()?;
+        if let Some(error) = &interruption
+            && error.kind() == io::ErrorKind::InvalidData
+        {
+            return Err(error.to_string());
+        }
         if version.is_empty() {
             return Err("The client is missing after the update.".into());
         }
@@ -161,7 +170,7 @@ impl Operation<'_> {
             "Installed"
         } else if !self.before.eq_ignore_ascii_case(&version) {
             "Updated"
-        } else if interrupted {
+        } else if interruption.is_some() {
             return Err("The connection closed before the update result arrived.".into());
         } else {
             "Unchanged"
@@ -192,8 +201,8 @@ impl Operation<'_> {
 
         self.event(stage, "", "", "");
         // The installer can outlive a broken connection. Only version reads can retry.
-        let interrupted = match self.request(command, stage) {
-            Ok(0) => false,
+        let interruption = match self.request(command, stage) {
+            Ok(0) => None,
             Ok(code) => {
                 return self.event(
                     "Failed",
@@ -207,12 +216,12 @@ impl Operation<'_> {
             }
             Err(RequestError::Interrupted(error)) => {
                 self.event("Retrying", &self.candidate, &error.to_string(), "");
-                true
+                Some(error)
             }
         };
         let detail = self.output.detail();
         self.event("Verifying", &self.candidate, "", "");
-        match self.verify(interrupted) {
+        match self.verify(interruption) {
             Ok((status, version)) => self.event(status, &version, "", &detail),
             Err(reason) => self.event(
                 "Unverified",

@@ -42,6 +42,8 @@ Each job runs one client at a time. In a normal run, both clients share one SSH 
 Windows uses a local mutex to block a second writer. The Bash session holds a file lock across both clients.
 If the reply to an update or installation is lost, the worker only reads the version again.
 It reports `Unverified` if it cannot confirm the change. It never repeats the write.
+The worker rejects an output line over 64 KiB to bound memory use.
+During an update, such a line triggers a version check and an `Unverified` result.
 If you stop an installer, read the installed version before you try again.
 
 ## Read the table
