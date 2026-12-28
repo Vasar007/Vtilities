@@ -37,6 +37,10 @@ else { "$version (Claude Code)" }
             $script = @'
 #!/usr/bin/env bash
 version=1.0.0
+if [[ -f $0.boundary ]]; then
+    printf '%65536s\0\n' 'codex-cli 1.0.0'
+    exit 0
+fi
 if [[ -f $0.slow ]]; then sleep 30; fi
 if [[ -f $0.state ]]; then read -r version <"$0.state"; fi
 if [[ $1 == update ]]; then
@@ -239,6 +243,14 @@ Describe 'Client execution' {
         $events[-1].Status | Should -Be 'Failed'
         $events[-1].Message | Should -Match 'timed out'
         "$bin/codex.calls" | Should -Not -Exist
+    }
+
+    It 'accepts 64 KiB of text after Bash drops a NUL byte' -Skip:$IsWindows {
+        New-TestClient codex
+        Set-Content "$bin/codex.boundary" 'boundary'
+        $events = @(& $worker -Site $site -Tool codex)
+        $events[-1].Status | Should -Be 'OK'
+        $events[-1].Version | Should -Be '1.0.0'
     }
 
     It 'rejects a long Bash line before the client closes it' -Skip:$IsWindows {
