@@ -96,7 +96,10 @@ function Invoke-VideoJob {
                     $activity = "Encode $file"
                     Write-HostIf $EnableLogging "Convert $source to $target."
                 }
-                'progress' { Write-Progress -Id 1 -Activity $activity -Status "Encoded $($message.time)" }
+                'progress' {
+                    Write-Progress -Id 1 -Activity $activity -Status "Encoded $($message.time)"
+                    $process.StandardInput.WriteLine('continue')
+                }
                 'finish' {
                     Write-Progress -Id 1 -Activity $activity -Completed
                     $activity = $null
@@ -112,7 +115,12 @@ function Invoke-VideoJob {
             throw "Video worker failed (exit $($process.ExitCode))."
         }
     } finally {
-        if (!$process.HasExited) { $process.Kill($true) }
+        if (!$process.HasExited) {
+            # A closed pipe lets Rust stop FFmpeg and remove the staged file.
+            $process.StandardInput.Close()
+            $process.StandardOutput.Close()
+            if (!$process.WaitForExit(5000)) { $process.Kill($true) }
+        }
         $process.Dispose()
         if ($activity) { Write-Progress -Id 1 -Activity $activity -Completed }
         if ($batch) { Write-Progress -Activity 'Resize videos' -Completed }

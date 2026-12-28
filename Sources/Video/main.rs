@@ -27,21 +27,43 @@ fn visible(file: &fs::DirEntry) -> io::Result<bool> {
     }
 }
 
-fn videos(folder: &Path, extensions: &[String]) -> Result<Vec<PathBuf>> {
+// PowerShell also treats a name such as ".mp4" as having an extension.
+fn extension(path: &Path) -> Option<&str> {
+    path.file_name()?
+        .to_str()?
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+}
+
+fn videos(
+    folder: &Path,
+    extensions: &[String],
+    failures: &mut Vec<String>,
+) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
-            && visible(&entry)?
-            && path.is_file()
-        {
-            if path.to_str().is_none() {
-                return Err("File name is not valid Unicode.".into());
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failures.push(error.to_string());
+                continue;
             }
-            files.push(path);
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let display = name.to_string_lossy();
+        if !extension(Path::new(display.as_ref()))
+            .is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+        {
+            continue;
+        }
+        match visible(&entry).and_then(|show| Ok(show && path.metadata()?.is_file())) {
+            Err(error) => failures.push(format!("{display}: {error}")),
+            Ok(false) => (),
+            Ok(true) if name.to_str().is_none() => {
+                failures.push(format!("{display}: File name is not valid Unicode."))
+            }
+            Ok(true) => files.push(path),
         }
     }
     files.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
@@ -76,8 +98,9 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let files = videos(source, extra)?;
-    if files.is_empty() {
+    let mut failures = Vec::new();
+    let files = videos(source, extra, &mut failures)?;
+    if files.is_empty() && failures.is_empty() {
         event(
             json!({"event":"warning", "message":format!("No video files in {}.", source.display())}),
         )?;
@@ -86,7 +109,6 @@ fn run() -> Result<()> {
 
     let action = format!("Resize to {value} with {encoder}");
     let mut ready = false;
-    let mut failures = Vec::new();
     for (index, input) in files.iter().enumerate() {
         let name = input.file_name().unwrap().to_string_lossy();
         let destination = target.join(format!("Resized {name}"));

@@ -157,6 +157,12 @@ fn report_progress(reader: impl BufRead) -> io::Result<()> {
             let time = time.split('.').next().unwrap();
             if time.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 event(json!({"event":"progress", "time":time}))?;
+                // The host can cancel even on the last progress update.
+                let mut reply = String::new();
+                io::stdin().read_line(&mut reply)?;
+                if reply.trim_end() != "continue" {
+                    return Err(io::Error::other("PowerShell stopped the conversion."));
+                }
             }
         }
     }

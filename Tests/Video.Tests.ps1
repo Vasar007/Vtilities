@@ -182,6 +182,35 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
             Should -BeExactly 'hevc'
     }
 
+    It 'does not publish or leave a temporary file when progress stops the command' {
+        Mock Write-Progress -ModuleName Vtilities {
+            if (!$Completed) { throw 'Stopped during encoding.' }
+        }
+        { Compress-Video $clip 'cancelled.mp4' -UseH264 -UseCpu } | Should -Throw '*Stopped during encoding*'
+        Test-Path -LiteralPath "$folder/cancelled.mp4" | Should -BeFalse
+        Get-ChildItem -LiteralPath $folder -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
+    }
+
+    It 'accepts a file name that consists of the extension alone' {
+        Compress-Video $clip '.mp4' -UseCpu -UseH264
+        Test-Path -LiteralPath "$folder/.mp4" -PathType Leaf | Should -BeTrue
+    }
+
+    It 'reports an invalid UTF-8 name after processing the other files' -Skip:(!$IsLinux) {
+        $batch = Join-Path $TestDrive 'invalid'
+        Initialize-Directory $false $batch
+        Copy-Item -LiteralPath $clip -Destination "$batch/good.mp4"
+        $fixture = 'import os, sys; path = os.fsencode(sys.argv[1]) + b"/bad\xff.mp4"'
+        & python -c "$fixture; open(path, 'xb').close()" $batch
+        if ($LASTEXITCODE) { throw 'Cannot create the invalid name.' }
+        try {
+            { Convert-VideoFolder $batch -Resolution 64:48 -UseCpu -UseH264 } | Should -Throw '*bad*Unicode*'
+            Test-Path -LiteralPath "$batch/Converted/Resized good.mp4" | Should -BeTrue
+        } finally {
+            & python -c "$fixture; os.unlink(path)" $batch
+        }
+    }
+
     It 'finishes valid clips after failures, then retries only the missing outputs' {
         $batch = Join-Path $TestDrive 'mixed'
         Initialize-Directory $false $batch

@@ -43,7 +43,7 @@ fn stage(job: &Job, input: &Path, target: &Path) -> Result<()> {
     }
     let parent = direct_parent(target)?;
     fs::create_dir_all(parent)?;
-    let extension = target.extension().ok_or("Missing output extension.")?;
+    let extension = crate::extension(target).ok_or("Missing output extension.")?;
     // Remove only our output and an empty directory, even if another file appears.
     let folder = Builder::new()
         .prefix(".vtilities-")
