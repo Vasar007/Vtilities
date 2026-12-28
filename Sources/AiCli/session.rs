@@ -1,7 +1,4 @@
-use crate::{
-    Client, Kind, Request,
-    output::{clean, diagnostic},
-};
+use crate::{Client, Kind, Request, output::clean};
 use process_wrap::std::{ChildWrapper, CommandWrap};
 use regex::Regex;
 use std::{
@@ -55,7 +52,10 @@ fn native(site: &Request, client: Client, op: &str) -> io::Result<Option<Command
 }
 
 fn shell(site: &Request) -> io::Result<Command> {
-    let script = include_str!("ClientSession.sh").replace('\r', "");
+    let script = format!(
+        "MAX_LINE_BYTES={MAX_LINE_BYTES}\n{}",
+        include_str!("ClientSession.sh").replace('\r', "")
+    );
     let user = if site.user.is_empty() {
         if site.kind == Kind::Ssh { "agent" } else { "-" }
     } else if Regex::new(r"^[a-z_][a-z0-9_-]*$")
@@ -121,7 +121,12 @@ fn shell(site: &Request) -> io::Result<Command> {
 type Line = io::Result<(bool, String)>;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
-fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, tx: SyncSender<Line>) {
+fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, tx: SyncSender<Line>, framed: bool) {
+    let limit = if framed {
+        MAX_LINE_BYTES + b"L:".len()
+    } else {
+        MAX_LINE_BYTES
+    };
     thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
         let mut line = Vec::new();
@@ -136,7 +141,7 @@ fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, tx: SyncSender<Line
             // Native progress can end in CR alone.
             let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
             let count = end.unwrap_or(bytes.len());
-            if line.len() + count > MAX_LINE_BYTES {
+            if line.len() + count > limit {
                 let _ = tx.send(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "The client output line is too long.",
@@ -197,8 +202,13 @@ impl Session {
         }
         let mut child = group.spawn()?;
         let (tx, lines) = mpsc::sync_channel(64);
-        read_pipe(child.stdout().take().unwrap(), false, tx.clone());
-        read_pipe(child.stderr().take().unwrap(), true, tx);
+        read_pipe(
+            child.stdout().take().unwrap(),
+            false,
+            tx.clone(),
+            !site.native(),
+        );
+        read_pipe(child.stderr().take().unwrap(), true, tx, false);
         Ok(Some(Self { child, lines }))
     }
 
@@ -243,7 +253,7 @@ impl Session {
             let data = clean(data);
             if !data.trim().is_empty() {
                 if !site.native() && stderr {
-                    reason = diagnostic(&data);
+                    reason.clone_from(&data);
                 }
                 emit(&data);
             }

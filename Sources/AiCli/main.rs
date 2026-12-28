@@ -128,6 +128,7 @@ impl Operation<'_> {
                 Err(RequestError::Interrupted(error)) => {
                     let reason = error.to_string();
                     let lower = reason.to_lowercase();
+                    let reason = output::diagnostic(&reason);
                     if self.site.kind != Kind::Ssh
                         || error.kind() == io::ErrorKind::InvalidData
                         || retries == 2
@@ -215,7 +216,12 @@ impl Operation<'_> {
                 return self.event("Failed", "", &error.to_string(), "");
             }
             Err(RequestError::Interrupted(error)) => {
-                self.event("Retrying", &self.candidate, &error.to_string(), "");
+                self.event(
+                    "Retrying",
+                    &self.candidate,
+                    &output::diagnostic(&error.to_string()),
+                    "",
+                );
                 Some(error)
             }
         };

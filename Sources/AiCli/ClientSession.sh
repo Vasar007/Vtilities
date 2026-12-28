@@ -63,7 +63,8 @@ while read -r client op; do
         locked=true
     fi
     run_client "$op" "${2:-$HOME/.local/bin}" "${3:-}" </dev/null 2>&1 |
-        while IFS= read -r line || [[ -n $line ]]; do
+        # Forward an oversized record before an unterminated line can fill memory.
+        while LC_ALL=C IFS= read -r -n "$((MAX_LINE_BYTES + 1))" line || [[ -n $line ]]; do
             printf 'L:%s\n' "${line//$'\r'/ }"
         done
     printf 'E:%s\n' "${PIPESTATUS[0]}"

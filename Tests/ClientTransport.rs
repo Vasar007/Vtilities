@@ -45,7 +45,7 @@ fn main() -> io::Result<()> {
         writeln!(log, "{request}")?;
         match request.as_str() {
             "codex version" if mode == "long-error" => {
-                eprintln!("Permission denied {}", "x".repeat(4096));
+                eprintln!("{} Permission denied", "x".repeat(4096));
                 return Ok(());
             }
             "codex version" if mode == "oversize" => {

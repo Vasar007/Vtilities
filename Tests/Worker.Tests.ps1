@@ -41,6 +41,11 @@ if [[ -f $0.slow ]]; then sleep 30; fi
 if [[ -f $0.state ]]; then read -r version <"$0.state"; fi
 if [[ $1 == update ]]; then
     echo update >>"$0.calls"
+    if [[ -f $0.oversize ]]; then
+        printf '%131072s' x
+        sleep 30
+        exit 1
+    fi
     if flock -n "$HOME" true; then echo 'The lock was free.'; exit 90; fi
     if [[ -f $0.fail ]]; then printf '\033[31mDownload\177\302\204 failed.\033[0m\n' >&2; exit 7; fi
     echo 'Connecting to 10.0.0.1'
@@ -234,6 +239,15 @@ Describe 'Client execution' {
         $events[-1].Status | Should -Be 'Failed'
         $events[-1].Message | Should -Match 'timed out'
         "$bin/codex.calls" | Should -Not -Exist
+    }
+
+    It 'rejects a long Bash line before the client closes it' -Skip:$IsWindows {
+        New-TestClient codex
+        Set-Content "$bin/codex.oversize" 'oversize'
+        $events = @(& $worker -Site $site -Tool codex -Action Update -TimeoutSeconds 5)
+        $events[-1].Status | Should -Be 'Unverified'
+        $events[-1].Message | Should -Match 'too long'
+        @(Get-Content "$bin/codex.calls").Count | Should -Be 1
     }
 
     It 'does not download an absent client or overwrite a second native copy' -Skip:$IsWindows {
