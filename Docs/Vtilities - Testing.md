@@ -4,6 +4,7 @@
 
 Use PowerShell 7 with PSResourceGet, FFmpeg and ffprobe on PATH.
 Use Python 3.11 or later for the Python tests.
+The client tests [build the Rust CLI](Vtilities%20-%20Installation.md#build-from-source) once per test run.
 The [NuGet tests](Vtilities%20-%20NuGet.md) also need Git and the .NET SDK 10 or later.
 They build a temporary library with no package feed and simulate NuGet reads and uploads.
 The [GitHub bot tests](Vtilities%20-%20GitHub%20Bot.md) use fake profiles, command results and API replies.
@@ -29,13 +30,24 @@ On Linux a local FFmpeg substitute also simulates an empty result and a missing 
 The Linux transport test drops a reply after an update. It verifies that the next request only reads the version.
 Do not use a real host or an account token in a test.
 
-## Client command parameters
+## Standalone CLI tests
 
-[Wrapper.Tests.ps1](../Tests/Wrapper.Tests.ps1) reads the four client commands and
-[the shared runner](../Sources/AiCli/Run.ps1) without running them.
-It compares parameter names, types, ranges and allowed values.
-If a command deliberately omits an option, list it in that command's `Omit` array.
-Keep tests for defaults and argument forwarding separate.
+On Windows, the tests compile a [transport fixture](../Tests/ClientTransport.rs) to stand in for SSH and WSL.
+It records each request and simulates a timeout, a lost reply and a version mismatch.
+
+For changes to the CLI, check the Rust code from the repository root.
+
+```powershell
+cargo test --locked --manifest-path Sources/AiCli/Cargo.toml --target-dir .local/AiCli
+cargo fmt --manifest-path Sources/AiCli/Cargo.toml --check
+rustfmt --edition 2024 --check Tests/ClientTransport.rs
+cargo clippy --locked --manifest-path Sources/AiCli/Cargo.toml --target-dir .local/AiCli --all-targets -- -D warnings
+```
+
+[The signal tests](../Tests/ai_cli_test.py) copy the executable to a temporary directory.
+They send Ctrl+Break on Windows or SIGINT on Linux during a fake update.
+They also close the output pipe before the final results.
+Run the PowerShell suite before the Python suite to test a fresh build.
 
 ## Required checks
 

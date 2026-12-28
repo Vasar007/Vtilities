@@ -13,6 +13,8 @@ jobs:
   tests:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    env:
+      VTILITIES_MUSL: ${{ matrix.name == 'Linux' && '1' || '0' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -38,7 +40,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Check the Rust CLI
+        shell: bash
+        run: |
+          cargo fmt --manifest-path Sources/AiCli/Cargo.toml --check
+          rustfmt --edition 2024 --check Tests/ClientTransport.rs
+          cargo clippy --locked --manifest-path Sources/AiCli/Cargo.toml --target-dir .local/AiCli --all-targets -- -D warnings
+          cargo test --locked --manifest-path Sources/AiCli/Cargo.toml --target-dir .local/AiCli
       - name: Test PowerShell and run PSScriptAnalyzer
         shell: pwsh
         run: |
@@ -49,6 +59,19 @@ jobs:
           dotnet-version: 10.0.x
       - name: Test Python and portable symbols
         run: python -m unittest discover -s Tests -p '*_test.py' -v
+      - name: Package the tested standalone CLI
+        shell: pwsh
+        run: |
+          $name = if ($IsWindows) { 'vtilities-ai.exe' } else { 'vtilities-ai' }
+          $null = New-Item -ItemType Directory -Path Package
+          Copy-Item -LiteralPath ".local/AiCli/release/$name" -Destination Package
+          $hash = (Get-FileHash -LiteralPath "Package/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -LiteralPath Package/SHA256SUMS -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vtilities-ai-${{ matrix.name }}-x64
+          path: Package/
+          if-no-files-found: error
 
   quality:
     name: Quality
