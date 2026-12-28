@@ -61,6 +61,11 @@ impl Request {
     }
 }
 
+enum RequestError {
+    Launch(io::Error),
+    Interrupted(io::Error),
+}
+
 struct Operation<'a> {
     site: &'a Request,
     client: Client,
@@ -81,11 +86,13 @@ impl Operation<'_> {
         );
     }
 
-    fn request(&mut self, command: &str, stage: &str) -> io::Result<i32> {
+    fn request(&mut self, command: &str, stage: &str) -> Result<i32, RequestError> {
         self.output.clear();
         let mut session = match self.session.take() {
             Some(session) => session,
-            None => match Session::start(self.site, self.client, command)? {
+            None => match Session::start(self.site, self.client, command)
+                .map_err(RequestError::Launch)?
+            {
                 Some(session) => session,
                 None => {
                     self.output.push("MISSING");
@@ -93,16 +100,18 @@ impl Operation<'_> {
                 }
             },
         };
-        let code = session.execute(self.site, self.client, command, |line| {
-            self.output.push(line);
-            if command != "version"
-                && let Some(version) = self.output.candidate(self.client)
-                && self.candidate != version
-            {
-                self.candidate = version;
-                self.event(stage, &self.candidate, "", "");
-            }
-        })?;
+        let code = session
+            .execute(self.site, self.client, command, |line| {
+                self.output.push(line);
+                if command != "version"
+                    && let Some(version) = Output::candidate(self.client, line)
+                    && self.candidate != version
+                {
+                    self.candidate = version;
+                    self.event(stage, &self.candidate, "", "");
+                }
+            })
+            .map_err(RequestError::Interrupted)?;
         if !self.site.native() {
             *self.session = Some(session);
         }
@@ -115,12 +124,12 @@ impl Operation<'_> {
             match self.request("version", "Checking") {
                 Ok(0) => return self.output.version(self.client),
                 Ok(code) => return Err(self.output.failure("version", code)),
-                Err(error) => {
+                Err(RequestError::Launch(error)) => return Err(error.to_string()),
+                Err(RequestError::Interrupted(error)) => {
                     let reason = error.to_string();
                     let lower = reason.to_lowercase();
                     if self.site.kind != Kind::Ssh
                         || retries == 2
-                        || error.kind() == io::ErrorKind::InvalidInput
                         || [
                             "permission denied",
                             "host key",
@@ -193,7 +202,10 @@ impl Operation<'_> {
                     &self.output.detail(),
                 );
             }
-            Err(error) => {
+            Err(RequestError::Launch(error)) => {
+                return self.event("Failed", "", &error.to_string(), "");
+            }
+            Err(RequestError::Interrupted(error)) => {
                 self.event("Retrying", &self.candidate, &error.to_string(), "");
                 true
             }

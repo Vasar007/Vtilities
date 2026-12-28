@@ -7,6 +7,9 @@ BeforeAll {
             Set-Content -LiteralPath "$bin/$Name.ps1" -Value @'
 $name = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
 $state = "$PSScriptRoot/$name.state"
+if (Test-Path "$PSScriptRoot/$name.broken") {
+    Set-Content -LiteralPath "$PSScriptRoot/$name.exe" -Value 'Invalid executable'
+}
 if (Test-Path "$PSScriptRoot/$name.progress") {
     [Console]::Write("Checking...`rcodex-cli 1.2.3-beta.1+build`r")
     exit 0
@@ -80,12 +83,12 @@ Describe 'Client commands with Windows transport fixtures' -Skip:(!$IsWindows) {
     AfterEach { $env:SystemRoot = $systemRoot }
 
     It 'reads both targets in configuration order and keeps previews read-only' {
-        Set-Content -LiteralPath "$ssh/mode" -NoNewline -Value normal
-        Set-Content -LiteralPath "$wsl/mode" -NoNewline -Value normal
+        Set-Content -LiteralPath "$ssh/mode","$wsl/mode" -NoNewline -Value parallel
         $rows = & "$root/ai-version.ps1" -ConfigPath $config -Target Linux,R,Remote -ThrottleLimit 2 -PassThru
         $LASTEXITCODE | Should -Be 0
         $rows.Target -join ',' | Should -Be 'Remote,Remote,Linux,Linux'
         $rows.Version -join ',' | Should -Be '2.0.0,1.0.0,2.0.0,1.0.0'
+        Set-Content -LiteralPath "$ssh/mode","$wsl/mode" -NoNewline -Value sequential
         $rows = & "$root/ai-update.ps1" -ConfigPath $config -Sequential -WhatIf -PassThru
         $LASTEXITCODE | Should -Be 0
         $rows.Status -join ',' | Should -Be 'Skipped,Skipped,Skipped,Skipped'
@@ -140,6 +143,15 @@ Describe 'Client execution' {
             $env:PATH = $previousPath
             $env:HOME = $previousHome
         }
+    }
+
+    It 'reports a failed launch before a native update starts' -Skip:(!$IsWindows) {
+        New-TestClient codex
+        Set-Content "$bin/codex.broken" 'replace'
+        $rows = @(& $worker -Site $site -Tool codex -Action Update)
+        $rows.Status -join ',' | Should -Be 'Checking,Updating,Failed'
+        $rows[-1].Message | Should -Not -BeNullOrEmpty
+        "$bin/codex.calls" | Should -Not -Exist
     }
 
     It 'reads a native version after carriage return progress' -Skip:(!$IsWindows) {

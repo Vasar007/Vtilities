@@ -25,7 +25,7 @@ static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub fn clean(line: &str) -> String {
-    CONTROL.replace_all(line, "").chars().take(1024).collect()
+    CONTROL.replace_all(line, "").into_owned()
 }
 
 #[derive(Default)]
@@ -40,7 +40,7 @@ impl Output {
         if self.0.len() == 32 {
             self.0.remove(0);
         }
-        self.0.push(line.to_owned());
+        self.0.push(line.chars().take(1024).collect());
     }
 
     pub fn detail(&self) -> String {
@@ -63,13 +63,13 @@ impl Output {
         Err("The client did not report a valid version.".into())
     }
 
-    pub fn candidate(&self, client: Client) -> Option<String> {
+    pub fn candidate(client: Client, line: &str) -> Option<String> {
         let pattern = match client {
             Client::Claude => &CLAUDE_UPDATE,
             Client::Codex => &CODEX_UPDATE,
         };
         pattern
-            .captures(self.0.last()?.trim())
+            .captures(line.trim())
             .map(|found| found[1].to_owned())
     }
 

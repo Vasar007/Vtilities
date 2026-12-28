@@ -23,6 +23,22 @@ fn main() -> io::Result<()> {
         .open(dir.join("requests"))?;
     writeln!(log, "connect")?;
     let mode = fs::read_to_string(dir.join("mode"))?;
+    let shared = if wsl { dir } else { dir.parent().unwrap() };
+    if mode == "parallel" {
+        fs::write(shared.join(if wsl { "wsl-ready" } else { "ssh-ready" }), "")?;
+        let peer = shared.join(if wsl { "ssh-ready" } else { "wsl-ready" });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !peer.exists() {
+            assert!(std::time::Instant::now() < deadline, "No overlap");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else if mode == "sequential" {
+        if wsl {
+            assert!(shared.join("ssh-done").exists(), "Overlapping jobs");
+        } else {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
     let changed = dir.join("changed");
     for line in io::stdin().lines() {
         let request = line?;
@@ -47,7 +63,7 @@ fn main() -> io::Result<()> {
                 }
                 fs::write(&changed, "")?;
                 if mode == "mismatch" {
-                    println!("L:Resolved version: 1.2.0");
+                    println!("L:{}Resolved version: 1.2.0", " ".repeat(1010));
                 }
                 if mode == "drop" || mode == "install" {
                     return Ok(());
@@ -56,6 +72,9 @@ fn main() -> io::Result<()> {
             _ => panic!("Unexpected request {request}"),
         }
         println!("E:0");
+    }
+    if mode == "sequential" && !wsl {
+        fs::write(shared.join("ssh-done"), "")?;
     }
     Ok(())
 }

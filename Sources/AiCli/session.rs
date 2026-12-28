@@ -129,14 +129,10 @@ fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, tx: SyncSender<Line
                     return;
                 }
             };
-            // Native progress can end in CR alone. Bound memory even without a terminator.
+            // Native progress can end in CR alone.
             let end = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
             let count = end.unwrap_or(bytes.len());
-            line.extend(
-                bytes[..count]
-                    .iter()
-                    .take(8192_usize.saturating_sub(line.len())),
-            );
+            line.extend_from_slice(&bytes[..count]);
             if (end.is_some() || bytes.is_empty()) && !line.is_empty() {
                 let text = String::from_utf8_lossy(&line).into_owned();
                 if tx.send(Ok((stderr, text))).is_err() {
