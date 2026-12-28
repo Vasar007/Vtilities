@@ -91,7 +91,8 @@ try {
                     if ($row.Status -notin $done) {
                         $row.Version = ''
                         $row.Status = if ($item.Writes[$client]) { 'Unverified' } else { 'Failed' }
-                        $row.Message = "The worker stopped. $($job.JobStateInfo.Reason.Message)".Trim()
+                        $row.Message = 'The worker stopped.'
+                        if ($job.JobStateInfo.Reason) { $row.Message += " $($job.JobStateInfo.Reason.Message)" }
                         $dirty = $true
                     }
                 }

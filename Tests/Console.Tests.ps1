@@ -58,21 +58,22 @@ Describe 'Command routing' {
 param($Site,$Tool,$Action,$InstallMissingCodex,$TimeoutSeconds)
 if ($Site.Name -eq 'Broken') { throw 'No session' }
 foreach ($client in $Tool) {
-    if ($client -eq 'codex' -and $Site.Name -in 'ReadCrash','WriteCrash') {
-        $stages = if ($Site.Name -eq 'WriteCrash') { 'Updating','Verifying','Retrying' } else { 'Checking','Retrying' }
+    if ($client -eq 'codex' -and $Site.Name -in 'ReadCrash','WriteCrash','EarlyExit') {
+        $stages = if ($Site.Name -eq 'ReadCrash') { 'Checking','Retrying' } else { 'Updating','Verifying','Retrying' }
         foreach ($stage in $stages) {
             [pscustomobject]@{
                 Target=$Site.Name; Tool=$client; Before='1.0.0'; Version='1.1.0'; Status=$stage
                 Message=''; Detail=''
             }
         }
+        if ($Site.Name -eq 'EarlyExit') { return }
         throw 'Lost worker'
     }
     $status = if ($Action -eq 'Version') { 'OK' } else { 'Updated' }
     if ($Site.Name -eq 'Empty') { $status = 'Missing' }
     [pscustomobject]@{
         Target=$Site.Name; Tool=$client; Before='1.0.0'; Version='1.0.0'; Status=$status
-        Message="$Action/$InstallMissingCodex/$TimeoutSeconds"
+        Message="$Action/$InstallMissingCodex/$TimeoutSeconds"; Detail=''
     }
 }
 '@ | Set-Content -LiteralPath "$folder/Sources/AiCli/Worker.ps1"
@@ -97,6 +98,15 @@ foreach ($client in $Tool) {
         $result[1].Version | Should -BeNullOrEmpty
         $result[3].Version | Should -BeNullOrEmpty
         $result[3].Message | Should -Not -Match 'System.Management.Automation'
+    }
+
+    It 'keeps results in strict mode when a worker ends without an exception' {
+        Set-StrictMode -Version Latest
+        '[{"Name":"EarlyExit","Kind":"Local"}]' | Set-Content -LiteralPath $config
+        $result = & "$folder/ai-update.ps1" -ConfigPath $config -PassThru
+        $LASTEXITCODE | Should -Be 1
+        $result.Status -join ',' | Should -Be 'Updated,Unverified'
+        $result[1].Version | Should -BeNullOrEmpty
     }
 
     It 'keeps previews read-only even with the missing client switch' {
