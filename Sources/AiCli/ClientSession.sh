@@ -14,7 +14,8 @@ install_codex() (
     installer=$(mktemp) || exit 1
     trap 'rm -f -- "$installer"' EXIT
     # Keep separate read and write offsets and leave no download behind on cancellation.
-    exec 7<"$installer" 8>"$installer" || exit 1
+    exec 7<"$installer" || exit 1
+    exec 8>"$installer" || exit 1
     rm -f -- "$installer" || exit 1
     trap - EXIT
     curl -fsSL --proto "=https" --proto-redir "=https" --max-time 90 \
