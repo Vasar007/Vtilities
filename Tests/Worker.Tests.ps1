@@ -175,6 +175,7 @@ Describe 'Standalone client commands' {
             @{ mode='retry'; status='Updated'; code=0; calls='connect,codex version,connect,codex version,codex update,codex version' }
             @{ mode='drop'; status='Updated'; code=0; calls='connect,codex version,codex update,connect,codex version' }
             @{ mode='slow'; status='Unverified'; code=3; calls='connect,codex version,codex update,connect,codex version' }
+            @{ mode='slow-hint'; status='Unverified'; code=3; calls='connect,codex version,codex update,connect,codex version' }
             @{ mode='mismatch'; status='Unverified'; code=3; calls='connect,codex version,codex update,codex version' }
             @{ mode='bad'; status='Failed'; code=1; calls='connect,codex version' }
         ) {
@@ -182,7 +183,8 @@ Describe 'Standalone client commands' {
             $row = Invoke-TestCli @('update','--config',$config,'--target','R','--tool','codex','--timeout','2','--yes') $code
             $row.status | Should -Be $status
             if ($mode -eq 'long-error') { $row.message.Length | Should -Be 1024 }
-            if ($mode -eq 'slow') { $row.message | Should -Match 'timed out' }
+            if ($mode -like 'slow*') { $row.message | Should -Match 'timed out' }
+            if ($mode -eq 'slow-hint') { $row.message | Should -Match 'Expected 1\.2\.0\. Found 1\.0\.0\.' }
             if ($mode -eq 'oversize') { $row.message | Should -Match 'too long' }
             if ($mode -eq 'prerelease') { $row.message | Should -Match '1\.2\.0-beta\.1' }
             (Get-Content -LiteralPath "$ssh/requests") -join ',' | Should -Be $calls

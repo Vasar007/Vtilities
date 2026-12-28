@@ -202,7 +202,10 @@ fn main() -> io::Result<()> {
             "codex version" => println!("L:codex-cli 1.0.0"),
             "claude version" => println!("L:2.0.0 (Claude Code)"),
             "codex update" | "codex install" => {
-                if mode == "slow" {
+                if mode == "slow-hint" {
+                    println!("L:Resolved version: 1.2.0");
+                }
+                if mode == "slow" || mode == "slow-hint" {
                     std::thread::sleep(Duration::from_secs(30));
                 }
                 fs::write(&changed, "")?;

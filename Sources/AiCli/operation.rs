@@ -160,9 +160,9 @@ impl Operation<'_> {
         }
     }
 
-    fn verify(&mut self, interruption: Option<io::Error>) -> Result<(Status, String), String> {
+    fn verify(&mut self, interruption: Option<&io::Error>) -> Result<(Status, String), String> {
         let version = self.version()?;
-        if let Some(error) = &interruption
+        if let Some(error) = interruption
             && error.kind() == io::ErrorKind::InvalidData
         {
             return Err(error.to_string());
@@ -250,14 +250,22 @@ impl Operation<'_> {
         };
         let detail = self.output.detail();
         self.event(Status::Verifying, &self.candidate, "", "");
-        match self.verify(interruption) {
+        match self.verify(interruption.as_ref()) {
             Ok((status, version)) => self.event(status, &version, "", &detail),
-            Err(reason) => self.event(
-                Status::Unverified,
-                "",
-                &reason,
-                &format!("{detail}\n{}", self.output.detail()),
-            ),
+            Err(mut reason) => {
+                if let Some(error) = interruption {
+                    let cause = output::diagnostic(&error.to_string());
+                    if reason != cause {
+                        reason = format!("{cause} {reason}");
+                    }
+                }
+                self.event(
+                    Status::Unverified,
+                    "",
+                    &reason,
+                    &format!("{detail}\n{}", self.output.detail()),
+                );
+            }
         }
     }
 }

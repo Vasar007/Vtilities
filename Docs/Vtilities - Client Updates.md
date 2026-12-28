@@ -44,6 +44,7 @@ A detached helper can continue after the native client exits and closes both out
 Only client output can supply a version or signal a missing client. The CLI keeps the reported version across later warnings.
 It rejects text lines over 64 KiB. Bash drops NUL bytes before it forwards text.
 A lost reply or oversized update record triggers a version read. Only SSH reads can retry.
+If an update times out and the version check fails, the result includes both reasons.
 The CLI never repeats an update or installation.
 
 ## Cancel a run
