@@ -32,8 +32,7 @@ For .NET libraries, see [NuGet releases](Docs/Vtilities%20-%20NuGet.md) to valid
 
 ## Files and video
 
-For video, [build the Rust worker](Docs/Vtilities%20-%20Installation.md#video) and put FFmpeg on PATH.
-File and archive commands need neither tool.
+For [video commands](Docs/Vtilities%20-%20Installation.md#video), put FFmpeg on PATH.
 
 ```powershell
 ./Import-Vtilities.ps1

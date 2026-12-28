@@ -1,7 +1,4 @@
 BeforeAll {
-    $project = Join-Path $PSScriptRoot '../Sources/Video'
-    & cargo build --locked --release --manifest-path "$project/Cargo.toml" --target-dir "$project/target"
-    if ($LASTEXITCODE) { throw 'Cannot build the video worker.' }
     Import-Module "$PSScriptRoot/../Sources/Vtilities/Vtilities.psd1" -Force
 }
 
@@ -132,7 +129,9 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
     }
 
     It 'copies every audio stream or mixes only the first two into AAC' {
-        $audio = Join-Path $TestDrive 'tracks.mkv'
+        $tracks = Join-Path $TestDrive 'tracks'
+        Initialize-Directory $false $tracks
+        $audio = Join-Path $tracks 'tracks.mkv'
         & ffmpeg -nostdin -loglevel error -i $clip -f lavfi -i 'sine=frequency=440:duration=1' `
             -f lavfi -i 'sine=frequency=880:duration=1' -f lavfi -i 'sine=frequency=220:duration=2' `
             -map 0:v -map 1:a -map 2:a -map 3:a -c:v copy -c:a pcm_s16le $audio
@@ -142,10 +141,13 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
             '-show_entries', 'packet=stream_index,data_hash', '-of', 'csv=p=0')
         $packets = & ffprobe @probe $audio | Sort-Object -Stable -Property { $_.Split(',')[0] }
         $packets.Count | Should -BeGreaterThan 0
-        (& ffprobe @probe "$TestDrive/copy.mkv" | Sort-Object -Stable -Property { $_.Split(',')[0] }) | Should -BeExactly $packets
+        Convert-VideoFolder $tracks -UseCpu -UseH264 -Resolution 64:48
+        foreach ($copy in "$tracks/copy.mkv", "$tracks/Converted/Resized tracks.mkv") {
+            (& ffprobe @probe $copy | Sort-Object -Stable -Property { $_.Split(',')[0] }) | Should -BeExactly $packets
+        }
 
         Compress-Video $audio 'mix.mp4' -UseCpu -UseH264 -MergeAudioTracks
-        $streams = & ffprobe -v error -select_streams a -show_entries stream=codec_name,duration -of json "$TestDrive/mix.mp4" |
+        $streams = & ffprobe -v error -select_streams a -show_entries stream=codec_name,duration -of json "$tracks/mix.mp4" |
             ConvertFrom-Json
         $streams.streams.Count | Should -Be 1
         $streams.streams[0].codec_name | Should -BeExactly 'aac'
@@ -156,7 +158,20 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
             '-show_entries', 'packet=data_hash', '-of', 'csv=p=0')
         $expected = & ffprobe @hashes "$TestDrive/reference.m4a"
         $expected.Count | Should -BeGreaterThan 0
-        (& ffprobe @hashes "$TestDrive/mix.mp4") | Should -BeExactly $expected
+        (& ffprobe @hashes "$tracks/mix.mp4") | Should -BeExactly $expected
+    }
+
+    It 'keeps the longer track in a mix and rejects a single track' {
+        $audio = Join-Path $TestDrive 'unequal.mp4'
+        & ffmpeg -nostdin -loglevel error -i $clip -f lavfi -i 'sine=frequency=440:duration=1' `
+            -f lavfi -i 'sine=frequency=880:duration=2' -map 0:v -map 1:a -map 2:a -c:v copy -c:a aac $audio
+        if ($LASTEXITCODE) { throw 'Cannot create unequal tracks.' }
+        Compress-Video $audio 'long.mp4' -UseCpu -UseH264 -MergeAudioTracks
+        $duration = & ffprobe -v error -select_streams a:0 -show_entries stream=duration -of csv=p=0 "$TestDrive/long.mp4"
+        [double]$duration | Should -BeGreaterThan 1.9
+        { Compress-Video "$TestDrive/long.mp4" 'single.mp4' -UseCpu -UseH264 -MergeAudioTracks } |
+            Should -Throw '*ffmpeg failed*'
+        Test-Path -LiteralPath "$TestDrive/single.mp4" | Should -BeFalse
     }
 
     It 'uses the current folder for a relative output folder and encodes HEVC' {
@@ -170,8 +185,42 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
             Pop-Location
         }
         $output = Join-Path $TestDrive 'out [1]/Resized source.MP4'
-        & ffprobe -v error -select_streams v -show_entries stream=codec_name,pix_fmt -of csv=p=0 $output |
-            Should -BeExactly 'hevc,yuv420p'
+        & ffprobe -v error -select_streams v -show_entries stream=codec_name,codec_tag_string,pix_fmt -of csv=p=0 $output |
+            Should -BeExactly 'hevc,hvc1,yuv420p'
+    }
+
+    It 'places the MP4 index before the media for streaming' {
+        Compress-Video $clip 'stream.mp4' -UseCpu -UseH264
+        $boxes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$folder/stream.mp4"))
+        $boxes.IndexOf('moov') | Should -BeGreaterThan 0
+        $boxes.IndexOf('moov') | Should -BeLessThan $boxes.IndexOf('mdat')
+    }
+
+    It 'rejects a copy that loses an empty audio stream' {
+        $source = Join-Path $TestDrive 'empty-track.mkv'
+        & ffmpeg -nostdin -loglevel error -i $clip -f lavfi -i 'sine=duration=1' -af 'aselect=0' -c:v copy -c:a aac $source
+        if ($LASTEXITCODE) { throw 'Cannot create the empty track.' }
+        & ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 $source | Should -BeExactly 'aac'
+        { Compress-Video $source 'lost.mp4' -UseCpu -UseH264 } | Should -Throw '*ffmpeg failed*'
+        Test-Path -LiteralPath "$TestDrive/lost.mp4" | Should -BeFalse
+    }
+
+    It 'does not turn attached cover art into video' {
+        $source = Join-Path $TestDrive 'cover.mp4'
+        & ffmpeg -nostdin -loglevel error -f lavfi -i 'sine=duration=1' -f lavfi -i 'color=size=128x96:rate=1:duration=1' `
+            -map 0:a -map 1:v -c:v mjpeg -c:a aac -disposition:v attached_pic $source
+        if ($LASTEXITCODE) { throw 'Cannot create the cover fixture.' }
+        { Compress-Video $source 'art.mkv' -UseCpu -UseH264 } | Should -Throw '*ffmpeg failed*'
+        Test-Path -LiteralPath "$TestDrive/art.mkv" | Should -BeFalse
+    }
+
+    It 'does not publish when the final progress update fails' {
+        Mock Write-Progress -ModuleName Vtilities {
+            if ($Completed) { throw 'Stopped at completion.' }
+        }
+        { Compress-Video $clip 'stopped.mp4' -UseCpu -UseH264 } | Should -Throw '*Stopped at completion*'
+        Test-Path -LiteralPath "$folder/stopped.mp4" | Should -BeFalse
+        Get-ChildItem -LiteralPath $folder -Force -Filter '.vtilities-*' | Should -BeNullOrEmpty
     }
 
     It 'passes the requested bitrate to the encoder' {
@@ -217,8 +266,9 @@ Describe 'FFmpeg integration' -Skip:(!(Get-Command ffmpeg -ErrorAction Ignore) -
         & python -c "$fixture; open(path, 'xb').close()" $batch
         if ($LASTEXITCODE) { throw 'Cannot create the invalid name.' }
         try {
-            { Convert-VideoFolder $batch -Resolution 64:48 -UseCpu -UseH264 } | Should -Throw '*bad*Unicode*'
+            { Convert-VideoFolder $batch -Resolution 64:48 -UseCpu -UseH264 } | Should -Throw '*bad*.mp4:*'
             Test-Path -LiteralPath "$batch/Converted/Resized good.mp4" | Should -BeTrue
+            (Get-ChildItem -LiteralPath "$batch/Converted" -File).Count | Should -Be 1
         } finally {
             & python -c "$fixture; os.unlink(path)" $batch
         }

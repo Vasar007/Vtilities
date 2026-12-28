@@ -11,7 +11,7 @@ On Linux, use `pwsh -File ./ai-version.ps1` from a Bash prompt.
 | Local Windows | Native Claude Code in `~/.local/bin` and Codex in `%LOCALAPPDATA%/Programs/OpenAI/Codex/bin` |
 | Linux or WSL | A regular user, Bash, flock and native clients in `~/.local/bin` |
 | SSH | OpenSSH, a trusted host key, a key for unattended login and a Linux account |
-| Video | [Rust worker](#video) and FFmpeg on PATH with the selected encoder |
+| [Video](#video) | FFmpeg on PATH with the selected encoder |
 | 7-Zip archives | The `7z` program on PATH |
 
 If you have only one client, select it with `-Tool claude` or `-Tool codex`.
@@ -27,30 +27,27 @@ Archive commands never remove the input. Check the archive before a separate cle
 
 ## Video
 
-Use stable Rust with Cargo and a native linker to build the worker on Windows or Linux.
-Run this command from the repository root before first use and after changes to the worker.
+Import the commands and preview the paths from the repository root.
+PowerShell starts FFmpeg directly when you remove `-WhatIf`.
 
 ```powershell
-cargo build --locked --release --manifest-path Sources/Video/Cargo.toml --target-dir Sources/Video/target
 ./Import-Vtilities.ps1 -Force
 Compress-Video ./clip.mp4 short.mp4 5M -UseCpu -UseH264 -WhatIf
 Convert-VideoFolder ./Clips -Resolution 1280:720 -UseCpu -UseH264 -WhatIf
 ```
 
-Cargo downloads the packages in [Cargo.lock](../Sources/Video/Cargo.lock) on the first build.
-To run without Cargo, copy the matching `vtilities-video.exe` on Windows or `vtilities-video` on Linux
-to `Sources/Video/target/release` in the checkout. Keep execute permission on Linux.
-The worker runs once per command. It selects files, starts FFmpeg and collects errors.
-It uses `serde_json` for progress and prompts and `tempfile` to publish a complete file without replacing another file.
-PowerShell handles paths, prompts and display. Preview needs the worker and starts no encoder.
+Both commands accept MP4, MKV and AVI. They select the first video stream and skip cover art.
+If a selected output stream has no packets, FFmpeg stops and the command discards the temporary file.
+MP4 files start with the index for early playback. HEVC in MP4 uses the `hvc1` tag.
+These commands process whole files. They do not cut time ranges or enforce an upload size limit.
 
-Remove `-WhatIf` to convert. Both commands accept MP4, MKV and AVI.
 The default is HEVC on NVIDIA hardware. Use `-UseH264` for H.264 and `-UseCpu` for software encoding.
 FFmpeg must support the selected encoder. Use `-EnableLogging $true` for file and encoder details.
 
 - `Compress-Video` resolves a relative output beside the input. The default bitrate is `20M`.
   It copies all audio tracks. With `-MergeAudioTracks` it mixes the first two into one AAC track.
-  If either track is missing or the output exists, the command fails.
+  The mix lasts as long as the longer track. If either track is missing, the mix fails.
+  For a single audio track, omit `-MergeAudioTracks`. Choose a new output file for every conversion.
 - `Convert-VideoFolder` reads one folder and copies audio. It writes `Converted/Resized <name>` under the input folder.
   A relative `-OutputFolderPath` starts at the current PowerShell location.
   Use even dimensions. Without `-Resolution` the command needs a Windows display.

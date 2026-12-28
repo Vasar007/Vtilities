@@ -42,89 +42,41 @@ function Get-FfmpegVideoEncoder {
 function Test-FfmpegVideoEncoder {
     param([bool]$EnableLogging, [Parameter(Mandatory)][string]$Encoder)
     Write-HostIf $EnableLogging "Look for $Encoder in FFmpeg."
-    $lines = Invoke-ToolkitProcess 'ffmpeg' @('-hide_banner', '-encoders')
+    try {
+        $lines = Invoke-ToolkitProcess 'ffmpeg' @('-hide_banner', '-encoders')
+    } catch [System.Management.Automation.CommandNotFoundException] {
+        throw 'Cannot find ffmpeg on PATH.'
+    }
     if (!($lines -match "^\s*V\S*\s+$([regex]::Escape($Encoder))\s")) {
         throw "FFmpeg does not list $Encoder. Install an FFmpeg build with this encoder or choose another encoder."
     }
     $true
 }
 
-function Invoke-VideoJob {
-    param([Management.Automation.PSCmdlet]$Caller, [bool]$EnableLogging, [string]$Encoder, [string[]]$Arguments)
-
-    $name = if ($IsWindows) { 'vtilities-video.exe' } else { 'vtilities-video' }
-    $worker = Join-Path $PSScriptRoot "../Video/target/release/$name"
-    if (![IO.File]::Exists($worker)) {
-        throw 'Build the video worker from the repository root with cargo build --release --locked --manifest-path Sources/Video/Cargo.toml --target-dir Sources/Video/target'
+function Invoke-VideoOutput {
+    param([string]$InputFile, [string]$OutputFile, [string]$Encoder, [string[]]$Options, [bool]$EnableLogging)
+    Write-HostIf $EnableLogging "Convert $InputFile to $OutputFile."
+    $arguments = @('-nostdin', '-n', '-loglevel', 'error', '-xerror', '-abort_on', 'empty_output_stream',
+        '-nostats', '-progress', 'pipe:1', '-i', $InputFile, '-map', '0:V:0', '-c:v', $Encoder) + $Options
+    if ([IO.Path]::GetExtension($OutputFile) -eq '.mp4') {
+        $arguments += '-movflags', '+faststart'
+        if ($Encoder -in 'libx265', 'hevc_nvenc') { $arguments += '-tag:v', 'hvc1' }
     }
-
-    $ffmpeg = Get-Command -Name ffmpeg -CommandType Application -ErrorAction Ignore | Select-Object -First 1 -ExpandProperty Source
-    $start = [Diagnostics.ProcessStartInfo]::new($worker)
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $start.RedirectStandardInput = $true
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
-    $start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.Encoding]::UTF8
-    $start.ArgumentList.Add("$ffmpeg")
-    $start.ArgumentList.Add($Encoder)
-    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
-
-    $batch = $false
-    $activity = $null
-    $process = [Diagnostics.Process]::Start($start)
-    try {
-        $errors = $process.StandardError.ReadToEndAsync()
-        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
-            $message = ConvertFrom-Json -InputObject $line
-            switch ($message.event) {
-                'confirm' {
-                    $source = $message.input
-                    $target = $message.output
-                    $file = [IO.Path]::GetFileName($source)
-                    $answer = if ($Caller.ShouldProcess($target, $message.action)) { 'yes' } else { 'no' }
-                    $process.StandardInput.WriteLine($answer)
+    Invoke-FileOutput $OutputFile {
+        param($Temp)
+        $activity = "Encode $([IO.Path]::GetFileName($InputFile))"
+        try {
+            Invoke-ToolkitProcess -Program 'ffmpeg' -Arguments ($arguments + $Temp) -OnOutput {
+                param($Line)
+                if ($Line -match '^out_time=(\d+:\d+:\d+)') {
+                    Write-Progress -Id 1 -Activity $activity -Status "Encoded $($Matches[1])"
                 }
-                'probe' { Write-HostIf $EnableLogging "Look for $Encoder in FFmpeg." }
-                'warning' { Write-Warning $message.message }
-                'batch' {
-                    $batch = $true
-                    Write-Progress -Activity 'Resize videos' -Status $file -PercentComplete (100 * $message.index / $message.count)
-                }
-                'start' {
-                    $activity = "Encode $file"
-                    Write-HostIf $EnableLogging "Convert $source to $target."
-                }
-                'progress' {
-                    Write-Progress -Id 1 -Activity $activity -Status "Encoded $($message.time)"
-                    $process.StandardInput.WriteLine('continue')
-                }
-                'finish' {
-                    Write-Progress -Id 1 -Activity $activity -Completed
-                    $activity = $null
-                    if ($message.saved) { Write-HostIf $EnableLogging "Saved $target." }
-                }
-                default { throw "Unknown video event: $($message.event)." }
             }
+        } finally {
+            Write-Progress -Id 1 -Activity $activity -Completed
         }
-        $process.WaitForExit()
-        $details = $errors.GetAwaiter().GetResult().TrimEnd()
-        if ($process.ExitCode) {
-            if ($details) { throw $details }
-            throw "Video worker failed (exit $($process.ExitCode))."
-        }
-    } finally {
-        if (!$process.HasExited) {
-            # A closed pipe lets Rust stop FFmpeg and remove the staged file.
-            $process.StandardInput.Close()
-            $process.StandardOutput.Close()
-            if (!$process.WaitForExit(5000)) { $process.Kill($true) }
-        }
-        $process.Dispose()
-        if ($activity) { Write-Progress -Id 1 -Activity $activity -Completed }
-        if ($batch) { Write-Progress -Activity 'Resize videos' -Completed }
     }
+    Write-HostIf $EnableLogging "Saved $OutputFile."
 }
 
 function Compress-Video {
@@ -148,8 +100,15 @@ function Compress-Video {
         Get-ToolkitPath (Join-Path ([IO.Path]::GetDirectoryName($source)) $OutputFile)
     }
     $encoder = Get-FfmpegVideoEncoder $EnableLogging $UseH264 $UseCpu
-    $mode = if ($MergeAudioTracks) { 'mix' } else { 'compress' }
-    Invoke-VideoJob $PSCmdlet $EnableLogging $encoder @($mode, $source, $destination, $Bitrate)
+    if (!$PSCmdlet.ShouldProcess($destination, "Compress $source with $encoder at $Bitrate")) { return }
+    $null = Test-FfmpegVideoEncoder $EnableLogging $encoder
+    $options = @('-b:v', $Bitrate)
+    if ($MergeAudioTracks) {
+        $options += '-filter_complex', '[0:a:0][0:a:1]amix=inputs=2:duration=longest[mix]', '-map', '[mix]', '-c:a', 'aac'
+    } else {
+        $options += '-map', '0:a?', '-c:a', 'copy'
+    }
+    Invoke-VideoOutput $source $destination $encoder $options $EnableLogging
 }
 
 function Convert-VideoFolder {
@@ -166,7 +125,55 @@ function Convert-VideoFolder {
     if (![IO.Directory]::Exists($source)) { throw "No input folder at $source." }
     $target = if ($OutputFolderPath) { Get-ToolkitPath $OutputFolderPath } else { Join-Path $source 'Converted' }
     if (!$Resolution) { $Resolution = Get-DisplayResolution }
+    if ($Resolution -notmatch '^([1-9]\d{0,4}):([1-9]\d{0,4})$' -or [int]$Matches[1] % 2 -or [int]$Matches[2] % 2) {
+        throw 'Specify an even width and height, for example 1920:1080.'
+    }
+
+    $extensions = Get-ValidVideoFileExtension
+    $files = @(Get-ChildItem -LiteralPath $source -File | Where-Object Extension -In $extensions)
+    if (!$files.Count) { Write-Warning "No video files in $source."; return }
     $encoder = Get-FfmpegVideoEncoder $EnableLogging $UseH264 $UseCpu
-    $extensions = (Get-ValidVideoFileExtension).TrimStart('.')
-    Invoke-VideoJob $PSCmdlet $EnableLogging $encoder (@('resize', $source, $target, $Resolution) + $extensions)
+    $format = if ($UseCpu -or $UseH264) { 'yuv420p' } else { 'p010le' }
+    $options = @('-map', '0:a?', '-vf', "scale=${Resolution}:flags=lanczos,setsar=1",
+        '-c:a', 'copy', '-pix_fmt', $format)
+    if ($UseCpu) {
+        $options += '-crf', '16', '-preset', 'veryslow'
+        if ($UseH264) {
+            $options += '-tune', 'film', '-x264-params', 'ref=5:bframes=8:me=umh:subme=9:trellis=2:rc-lookahead=60'
+        } else {
+            $options += '-tune', 'grain', '-x265-params',
+                'aq-mode=3:aq-strength=1.2:psy-rd=2:psy-rdoq=1.5:rd=6:bframes=8:ref=6:ctu=32:subme=4:merange=64:rc-lookahead=60'
+        }
+    } else {
+        $options += '-rc', 'vbr', '-cq', '16', '-b:v', '0'
+    }
+
+    $ready = $false
+    $failures = [Collections.Generic.List[string]]::new()
+    try {
+        for ($i = 0; $i -lt $files.Count; $i++) {
+            $file = $files[$i]
+            $destination = Join-Path $target "Resized $($file.Name)"
+            if (Test-Path -LiteralPath $destination -PathType Leaf) {
+                Write-Warning "Skipped existing output: $destination."
+                continue
+            }
+            if (!$PSCmdlet.ShouldProcess($destination, "Resize to $Resolution with $encoder")) { continue }
+            if (!$ready) {
+                $null = Test-FfmpegVideoEncoder $EnableLogging $encoder
+                $ready = $true
+            }
+            Write-Progress -Activity 'Resize videos' -Status $file.Name -PercentComplete (100 * $i / $files.Count)
+            try {
+                Invoke-VideoOutput $file.FullName $destination $encoder $options $EnableLogging
+            } catch {
+                $failures.Add("$($file.Name): $($_.Exception.Message)")
+            }
+        }
+    } finally {
+        if ($ready) { Write-Progress -Activity 'Resize videos' -Completed }
+    }
+    if ($failures.Count) {
+        throw "Failed to resize $($failures.Count) video(s).$([Environment]::NewLine)$($failures -join [Environment]::NewLine)"
+    }
 }
