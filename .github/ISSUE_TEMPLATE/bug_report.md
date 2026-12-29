@@ -2,6 +2,7 @@
 name: Bug report
 about: Report a problem
 title: "fix(<scope>): <what is wrong>"
+labels: bug
 ---
 
 ## What happens
