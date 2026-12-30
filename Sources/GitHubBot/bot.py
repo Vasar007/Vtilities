@@ -102,12 +102,21 @@ Pass the exact SHA as `--target` with the release title and a notes file. Then r
 For an authorized merge or release as the bot, use `gh --mode full pr merge` or `gh --mode full release create` in the launcher.
 Never repeat an uncertain write. Read the remote state first.
 """
+OLD_BOT_RULE, OLD_OWNER_RULE = BOT_RULE, OWNER_RULE
+FALLBACK = (
+    "Use GitHub CLI, including gh api. Only if the bot CLI executable is absent, use the local "
+    "`github` MCP server for bot work. Never use MCP for personal work or to retry a failed command."
+)
+BOT_RULE = OLD_BOT_RULE.replace("For a missing command, use the local `github` MCP server as the bot.", FALLBACK)
+OWNER_RULE = OLD_OWNER_RULE.replace(
+    "The local `github` MCP server always uses the bot too. Never use it for personal work.", FALLBACK
+)
 RULE = OWNER_RULE if OWNER_FIRST else BOT_RULE
 # Each text that setup wrote. A longer rule comes before the rule that it extends.
 POINTER = f"""
 Before any GitHub action, push or commit, run `python3 -I -B "$HOME/{FOLDER}/bot.py" instructions` and follow its output. Stop and report any failure.
 """
-MANAGED = (BOT_RULE, OWNER_RULE, BASE_RULE, PREVIOUS_RULE, POINTER)
+MANAGED = (BOT_RULE, OWNER_RULE, OLD_BOT_RULE, OLD_OWNER_RULE, BASE_RULE, PREVIOUS_RULE, POINTER)
 
 
 def require(ok, message):
@@ -356,6 +365,23 @@ def gh_path():
             "Check the local GitHub CLI binary.",
         )
     return binary
+
+
+def cli_available():
+    """Only absence permits MCP. A failed integrity check must stop setup."""
+    try:
+        gh_path().stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def check_access(info, pem):
+    if cli_available():
+        endpoint = f"repos/{PERSONAL}/{info['repo']}/branches?per_page=1"
+        require(run_gh(info, pem, ["api", endpoint, "--silent"]) == 0, "CLI repository check failed.")
+    else:
+        probe(info, pem)
 
 
 def check_gh_args(args):
@@ -817,17 +843,23 @@ def changes():
         require(path.is_file(), f"Start both clients and check the missing file: {path}")
     python = HOME / "AppData/Local/Microsoft/WindowsApps/python3.exe" if WIN else Path("/usr/bin/python3")
     spec = {"command": str(python), "args": ["-I", "-B", str(ROOT / "bot.py"), "serve"]}
-    active = json.loads(client.read_bytes()).get("mcpServers", {}).get("github")
+    use_mcp = not cli_available()
+    original = client.read_bytes()
+    claude = json.loads(original)
+    active = claude.get("mcpServers", {}).get("github")
     require(
-        active is None or all(active.get(k) == v for k, v in spec.items()) and not active.get("env"),
+        active is None or active == spec or active == dict(spec, type="stdio"),
         "A different Claude GitHub MCP server exists.",
     )
     edits = []
-    raw = cfg.read_bytes()
+    if active is not None and not use_mcp:
+        del claude["mcpServers"]["github"]
+        edits.append((client, (json.dumps(claude, indent=2, ensure_ascii=False) + "\n").encode(), original))
+    before_cfg = raw = cfg.read_bytes()
     conf = tomllib.loads(raw.decode("utf-8-sig"))
     block = ""
     existing = conf.get("mcp_servers", {}).get("github")
-    if existing is None:
+    if existing is None and use_mcp:
         block += (
             "\n[mcp_servers.github]\ncommand = "
             + json.dumps(spec["command"])
@@ -835,8 +867,18 @@ def changes():
             + json.dumps(spec["args"])
             + "\n"
         )
-    else:
+    elif existing is not None:
         require(existing == spec, "A different Codex GitHub MCP server exists.")
+        if not use_mcp:
+            updated, count = re.subn(
+                rb"(?m)^\[mcp_servers\.github\]\r?\ncommand = [^\r\n]+\r?\nargs = [^\r\n]+(?:\r?\n|$)", b"", raw
+            )
+            del conf["mcp_servers"]["github"]
+            if not conf["mcp_servers"]:
+                del conf["mcp_servers"]
+            require(count == 1 and tomllib.loads(updated.decode("utf-8-sig")) == conf,
+                    "Review the Codex GitHub MCP block.")
+            raw = updated
     app = conf.get("apps", {}).get(CONNECTOR)
     if app is None:
         block += (
@@ -850,10 +892,10 @@ def changes():
             and set(app.get("omit_tools_from", [])) == {"code_mode", "direct", "deferred"},
             "Review the Codex GitHub app configuration.",
         )
-    if block:
+    if block or raw != before_cfg:
         updated = raw + block.encode()
         tomllib.loads(updated.decode("utf-8-sig"))
-        edits.append((cfg, updated, raw))
+        edits.append((cfg, updated, before_cfg))
     raw = settings.read_bytes()
     if json.loads(raw).get("enabledPlugins", {}).get(PLUGIN):
         updated, n = re.subn(rb'("github@claude-plugins-official"\s*:\s*)true\b', rb"\g<1>false", raw)
@@ -866,13 +908,13 @@ def changes():
         content = with_rule(raw or b"")
         if content != (raw or b""):
             edits.append((p, content, raw))
-    return spec, active, edits
+    return spec, use_mcp and active is None, edits
 
 
 def configure():
     require(BOT_ID, "Set bot_id in the local profile before updating clients.")
-    spec, active, edits = changes()
-    if active is None:
+    spec, add_server, edits = changes()
+    if add_server:
         cli = HOME / ".local/bin" / ("claude.exe" if WIN else "claude")
         sp.run(
             [str(cli), "mcp", "add-json", "-s", "user", "github", "-"],
@@ -882,7 +924,7 @@ def configure():
             check=True,
             timeout=40,
         )
-        require(changes()[1] is not None, "Claude did not add the server.")
+        require(not changes()[1], "Claude did not add the server.")
     for path, data, before in edits:
         atomic(path, data, before)
     require(not changes()[2], "Check the client configuration.")
@@ -895,8 +937,7 @@ def activate(info, pem):
     require(re.fullmatch(r"[\w.-]+", info["repo"]), "Invalid repository name.")
     require(info.get("fingerprint") == fingerprint(pem), "The assigned public key does not match.")
     changes()
-    probe(info, pem)
-    run_gh(info, pem, ["whoami"])
+    check_access(info, pem)
     if RECORD.exists():
         require(json.loads(RECORD.read_bytes())["app"] == info["app"], "Another app is active.")
     if not WIN or secret(info["app"]) != pem:
@@ -948,9 +989,9 @@ def main():
     if action == "gh" and options.args[:1] == ["--as"]:
         sys.exit(personal_gh(options.args))
     if action == "check":
-        verify_server()
+        if not cli_available():
+            verify_server()
         node_path()
-        require(gh_path().is_file(), "GitHub CLI is missing.")
         if not WIN and not KERNEL:
             args = ["/usr/bin/systemd-creds", "encrypt", "--user", "--name=probe", "-", "-"]
             blob = sp.run(args, input=b"probe", capture_output=True, timeout=12, check=True).stdout
@@ -969,6 +1010,8 @@ def main():
         print("Active on", os.uname().nodename)
     else:
         require(RECORD.is_file(), "Run setup.py on Windows. For a remote host, use --key HOST PEM.")
+        if action == "serve":
+            require(not cli_available(), "GitHub CLI is installed. Use bot.py gh.")
         info = json.loads(RECORD.read_bytes())
         require(info["slug"] == PROFILE["slug"], "Check the installed app slug.")
         pem = secret(info["app"])
@@ -979,10 +1022,9 @@ def main():
         elif action == "gh":
             sys.exit(run_gh(info, pem, options.args))
         elif action == "status":
-            probe(info, pem)
-            run_gh(info, pem, ["whoami"])
-            _, active, edits = changes()
-            require(active and not edits, "Run setup again to finish the configuration.")
+            check_access(info, pem)
+            _, add_server, edits = changes()
+            require(not add_server and not edits, "Run setup again to finish the configuration.")
             print(info["slug"] + "[bot] can read the test repository.")
             print("Default identity in instructions:", PERSONAL if OWNER_FIRST else BOT_LOGIN)
         else:

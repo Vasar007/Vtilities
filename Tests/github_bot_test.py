@@ -642,6 +642,58 @@ class LauncherTest(unittest.TestCase):
         publish.assert_called_once()
         self.assertEqual(publish.call_args.args[2].repo, "example-owner/tool")
 
+    def test_configure_removes_only_managed_servers_and_is_repeatable(self):
+        self.client_files()
+        cfg = self.home / ".codex/config.toml"
+        client = self.home / ".claude.json"
+        cfg.write_text('[mcp_servers.other]\ncommand = "keep"\n')
+        spec, add, edits = self.bot.changes()
+        self.assertTrue(add)
+        for path, data, original in edits:
+            self.bot.atomic(path, data, original)
+        client.write_text(json.dumps({"mcpServers": {"github": spec, "other": {}}, "x": 1}))
+        self.launch.return_value = Path(__file__)
+        self.bot.configure()
+        self.bot.configure()
+        self.assertEqual(json.loads(client.read_bytes()), {"mcpServers": {"other": {}}, "x": 1})
+        self.assertEqual(self.bot.tomllib.loads(cfg.read_text())["mcp_servers"], {"other": {"command": "keep"}})
+        self.proc.assert_not_called()
+
+    def test_cli_present_rejects_mcp_before_reading_credentials(self):
+        self.launch.return_value = Path(__file__)
+        self.bot.RECORD.parent.mkdir(parents=True, exist_ok=True)
+        self.bot.RECORD.write_text("{}")
+        with patch.object(sys, "argv", ["bot.py", "serve"]), patch.object(self.bot, "secret") as secret:
+            self.assertRaisesRegex(RuntimeError, "CLI is installed", self.bot.main)
+            secret.assert_not_called()
+
+    def test_only_absent_cli_selects_mcp(self):
+        info = dict(self.info, repo="tool")
+        with patch.object(self.bot, "probe") as probe, patch.object(self.bot, "run_gh") as cli:
+            self.bot.check_access(info, b"dummy")
+            probe.assert_called_once()
+            cli.assert_not_called()
+            probe.reset_mock()
+            self.launch.return_value = Path(__file__)
+            cli.return_value = 0
+            self.bot.check_access(info, b"dummy")
+            self.assertEqual(cli.call_args.args[2][0], "api")
+            cli.return_value = 1
+            self.assertRaises(RuntimeError, self.bot.check_access, info, b"dummy")
+            cli.side_effect = PermissionError
+            self.assertRaises(PermissionError, self.bot.check_access, info, b"dummy")
+            self.launch.side_effect = RuntimeError("integrity")
+            self.assertRaises(RuntimeError, self.bot.check_access, info, b"dummy")
+            probe.assert_not_called()
+
+    def test_custom_mcp_configuration_stays_intact(self):
+        self.client_files()
+        self.launch.return_value = Path(__file__)
+        cfg = self.home / ".codex/config.toml"
+        cfg.write_text('[mcp_servers.github]\ncommand = "custom"\n')
+        self.assertRaisesRegex(RuntimeError, "different Codex", self.bot.configure)
+        self.assertIn("custom", cfg.read_text())
+
     def test_instruction_upgrade_preserves_other_text(self):
         claude, codex = self.client_files()
         for path, rule in ((claude, self.bot.PREVIOUS_RULE), (codex, self.bot.BASE_RULE)):
@@ -694,8 +746,8 @@ class LauncherTest(unittest.TestCase):
     def test_generated_rules_keep_the_text_that_hosts_already_store(self):
         # Hosts store this text. For new wording, keep the old text in MANAGED, then update the digest.
         for rule, digest in (
-            (self.bot.BOT_RULE, "fdff378d88762bfac8a37e1301261bbee0adbfa819f4fe7b210c8bf007559651"),
-            (self.bot.OWNER_RULE, "ad233214dddea1f635d2d326f00d3b2639a585ca1b0c90fb4681a36d57c37382"),
+            (self.bot.OLD_BOT_RULE, "fdff378d88762bfac8a37e1301261bbee0adbfa819f4fe7b210c8bf007559651"),
+            (self.bot.OLD_OWNER_RULE, "ad233214dddea1f635d2d326f00d3b2639a585ca1b0c90fb4681a36d57c37382"),
         ):
             self.assertEqual(hashlib.sha256(rule.encode()).hexdigest(), digest)
 
@@ -710,8 +762,8 @@ class LauncherTest(unittest.TestCase):
                 patch.object(launcher, "secret", return_value=b"dummy"),
                 patch.object(launcher, "fingerprint", return_value="fp"),
                 patch.object(launcher, "probe"),
-                patch.object(launcher, "run_gh"),
-                patch.object(launcher, "changes", return_value=({}, {"command": "python3"}, [])),
+                patch.object(launcher, "check_access"),
+                patch.object(launcher, "changes", return_value=({}, False, [])),
                 redirect_stdout(output),
             ):
                 launcher.main()
