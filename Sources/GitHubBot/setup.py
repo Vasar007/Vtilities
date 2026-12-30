@@ -390,16 +390,16 @@ def main():
             remote(host, "status", read_key=True) == expected,
             "The restored key differs from the host assignment.",
         )
-        print(host, "restored its own key. CLI and MCP checks passed.")
+        print(host, "restored its own key. GitHub access check passed.")
         return
     for host, _ in args.key:
         if host not in HOSTS and host != "windows":
             parser.error("Choose windows or a configured host.")
         if host in HOSTS and host not in args.hosts:
             args.hosts.append(host)
-    bot.verify_server()
+    if not bot.cli_available():
+        bot.verify_server()
     bot.node_path()
-    bot.require(bot.gh_path().is_file(), "GitHub CLI is missing on the PC.")
     bot.changes()
     importing = {host for host, _ in args.key}
     live = {}

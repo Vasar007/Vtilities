@@ -58,7 +58,7 @@ def load_setup(root, merge=False):
         activate=Mock(),
         verify_server=Mock(),
         node_path=Mock(),
-        gh_path=Mock(return_value=Path(__file__)),
+        cli_available=Mock(return_value=True),
         changes=Mock(),
         atomic=lambda p, data, *args: p.write_bytes(data),
     )

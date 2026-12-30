@@ -1,6 +1,6 @@
 # GitHub bot for coding agents
 
-The launcher uses a GitHub App for the GitHub CLI and the local GitHub MCP server.
+The launcher uses GitHub CLI for bot work. A local GitHub MCP server can serve the bot only when the CLI executable is missing.
 The local profile selects the default author in the instructions: the app or the owner account.
 The launcher never changes the active CLI account or global Git configuration.
 
@@ -38,7 +38,7 @@ The controller can also update those rules with `-Setup --hosts` and the target 
 ./Install-GitHubBot.ps1
 ```
 
-Extract the Windows or Linux x86-64 executable from GitHub MCP Server 2.3.0 into the installation folder.
+Only hosts without a bot CLI need the fallback. On those hosts, extract the Windows or Linux x86-64 executable from GitHub MCP Server 2.3.0 into the installation folder.
 The launcher checks the binary against the pinned hash before use.
 On Linux without a system CLI, place the [GitHub CLI 2.106.0](https://github.com/cli/cli/releases/tag/v2.106.0) Linux x86-64 binary there as `gh`.
 
@@ -50,8 +50,13 @@ Set the reported bot ID in each profile and repeat setup. Setup reuses the app a
 If registration stops with `app.pending`, check the registration on GitHub before another attempt.
 Review the unused key before you remove the marker. Never register a second app to fix an access error.
 
-Setup adds a local MCP server named `github`, disables the personal GitHub tools and adds rules to the clients.
-It checks the installation login and tests CLI and MCP access. A single repository serves as a read test.
+Setup disables the personal GitHub integrations and adds rules to the clients.
+With the CLI installed, setup and status check the bot login and read a repository through `gh api`.
+Only a missing executable selects MCP. An authentication error, a failed command or a failed integrity check stops the operation.
+Use `gh api` when a dedicated CLI command is missing. Never replay a failed write through MCP.
+
+Run `configure` after installing or removing the CLI. It removes the launcher's own GitHub MCP entries when the CLI is present.
+Without the CLI it registers the fallback in both clients. Review any custom GitHub server entries before running setup.
 Restart both clients after an update.
 
 ## Choose the default identity
@@ -64,7 +69,7 @@ It does not change the launcher commands. Without `--as`, `gh` in the launcher a
 
 | Value | Default author in the output | Other author |
 | --- | --- | --- |
-| `bot` or no setting | The app, through the launcher and the local MCP server | The owner account, for one action that the owner requests |
+| `bot` or no setting | The app through the CLI launcher | The owner account, for one action that the owner requests |
 | `owner` | The owner account, through the plain GitHub CLI | The app, for work that the owner assigns to it |
 
 Each host reads its own profile. The controller does not copy this setting to a target.
@@ -92,7 +97,7 @@ The launcher cannot check a plain CLI command. Review these limits before you se
 
 ## Test the bot login
 
-Some clients use the exit code of `gh auth status` to choose between the CLI and MCP.
+Use this check to verify the identity. A failed check never authorizes MCP.
 For the bot, run this command from the checkout.
 
 ```powershell
@@ -155,7 +160,7 @@ The launcher rejects ambiguous targets. For `gh api`, put the repository endpoin
 The launcher does not infer a target from the working directory, a GraphQL query or a pull request URL.
 Commands without an explicit target and commands for the configured owner keep the original installation.
 
-For MCP, start a separate stdio session with `serve --repo` for one external repository.
+Only when the bot CLI is absent, start a separate MCP stdio session with `serve --repo` for one external repository.
 The launcher gives this session a token for that repository and keeps the app key out of the child process.
 Restart the session when the token expires after one hour. Plain `serve` keeps automatic renewal on the original installation.
 See [GitHub App permissions](Vtilities%20-%20GitHub%20Permissions.md#external-access) for the limits.
