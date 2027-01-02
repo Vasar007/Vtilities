@@ -18,13 +18,13 @@ pub(crate) struct Plan {
 
 #[derive(Parser)]
 #[command(
-    name = "vtilities-ai",
+    name = "vtil-ai",
     version,
     about = "Check and update Claude Code and Codex on Windows and Linux",
     after_help = "Without --target or --all, only the local machine is selected.\n\
-                  Examples:\n  vtilities-ai versions --all --json\n  \
-                  vtilities-ai update --target server --tool codex --dry-run\n  \
-                  vtilities-ai install codex --target linux --yes"
+                  Examples:\n  vtil-ai versions --all --json\n  \
+                  vtil-ai update --target server --tool codex --dry-run\n  \
+                  vtil-ai install codex --target linux --yes"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -260,7 +260,7 @@ mod tests {
     ]"#;
 
     fn select(args: &[&str], data: &str) -> Result<Vec<String>, String> {
-        let args = ["vtilities-ai", "versions"]
+        let args = ["vtil-ai", "versions"]
             .into_iter()
             .chain(args.iter().copied());
         let cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
@@ -333,7 +333,7 @@ mod tests {
             vec!["update", "--tool", "codex,"],
             vec!["install", "claude"],
         ] {
-            assert!(Cli::try_parse_from(std::iter::once("vtilities-ai").chain(args)).is_err());
+            assert!(Cli::try_parse_from(std::iter::once("vtil-ai").chain(args)).is_err());
         }
     }
 }

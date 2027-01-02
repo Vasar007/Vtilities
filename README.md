@@ -9,9 +9,9 @@ For client commands, [download or build the CLI](Docs/Vtilities%20-%20Installati
 Put the executable on PATH and run it from any shell. The other tools use PowerShell in the repository root.
 
 ```text
-vtilities-ai versions
-vtilities-ai update --dry-run
-vtilities-ai update --tool codex
+vtil-ai versions
+vtil-ai update --dry-run
+vtil-ai update --tool codex
 ```
 
 The default target is the local machine. Updates use the native clients that you already installed.
@@ -22,10 +22,10 @@ For .NET libraries, see [NuGet releases](Docs/Vtilities%20-%20NuGet.md) to valid
 
 | Command | Purpose |
 | --- | --- |
-| `vtilities-ai versions` | Read client versions without an update. |
-| `vtilities-ai update` | Update installed clients and read their versions again. |
-| `vtilities-ai update --tool claude` | Update only Claude Code. |
-| `vtilities-ai install codex` | Install a missing Codex client on a Linux target. |
+| `vtil-ai versions` | Read client versions without an update. |
+| `vtil-ai update` | Update installed clients and read their versions again. |
+| `vtil-ai update --tool claude` | Update only Claude Code. |
+| `vtil-ai install codex` | Install a missing Codex client on a Linux target. |
 | `./Import-Vtilities.ps1` | Load the file, archive and video commands. |
 | `./Remove-Vtilities.ps1` | Unload the module from this session. |
 | `./Install-GitHubBot.ps1` | Install the [GitHub bot launcher](Docs/Vtilities%20-%20GitHub%20Bot.md) outside the checkout. |

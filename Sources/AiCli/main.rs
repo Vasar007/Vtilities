@@ -1,5 +1,5 @@
 #[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("vtilities-ai supports Windows and Linux.");
+compile_error!("vtil-ai supports Windows and Linux.");
 
 mod cli;
 mod display;
@@ -305,7 +305,7 @@ fn main() -> ExitCode {
     match start() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            let _ = writeln!(io::stderr(), "vtilities-ai: {error}");
+            let _ = writeln!(io::stderr(), "vtil-ai: {error}");
             ExitCode::from(2)
         }
     }

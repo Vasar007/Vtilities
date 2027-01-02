@@ -4,11 +4,11 @@
 The default target is local. Remote work requires an explicit selection.
 
 ```text
-vtilities-ai versions
-vtilities-ai versions --all --json
-vtilities-ai update --target PC,Server --tool codex --dry-run
-vtilities-ai update --target PC,Server --tool codex
-vtilities-ai install codex --target Server --yes
+vtil-ai versions
+vtil-ai versions --all --json
+vtil-ai update --target PC,Server --tool codex --dry-run
+vtil-ai update --target PC,Server --tool codex
+vtil-ai install codex --target Server --yes
 ```
 
 ## Plan a run
@@ -53,7 +53,7 @@ Press Ctrl+C to stop new work and close active sessions. Linux also handles SIGT
 If the parent ignores SIGHUP, as with `nohup`, the CLI keeps that setting.
 Completed results remain visible. Unstarted work and interrupted reads show `Cancelled`.
 A write interrupted before verification shows `Unverified` with an empty final version.
-A remote installer can stop partway or outlive a closed connection. Run `vtilities-ai versions --target Server` before another update.
+A remote installer can stop partway or outlive a closed connection. Run `vtil-ai versions --target Server` before another update.
 
 ## Results
 

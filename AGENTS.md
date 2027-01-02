@@ -1,5 +1,6 @@
 # Vtilities
 
+- Keep the repository name Vtilities. Use the short prefix `vtil-` for CLI commands and their aliases, for example `vtil-ai`.
 - Keep shared code under `Sources` and thin commands at the root. Use PascalCase folder names.
 - Use PowerShell 7 for the toolkit. Explain the benefit of each new runtime or dependency.
 - Keep host aliases, credentials, backups and local policy files out of Git.
