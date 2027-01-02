@@ -13,7 +13,7 @@ if ($IsWindows) {
     $options += '--config','target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]'
 }
 cargo @options
-if ($LASTEXITCODE) { throw 'Could not build vtilities-ai.' }
-$name = if ($IsWindows) { 'vtilities-ai.exe' } else { 'vtilities-ai' }
+if ($LASTEXITCODE) { throw 'Could not build vtil-ai.' }
+$name = if ($IsWindows) { 'vtil-ai.exe' } else { 'vtil-ai' }
 $null = [IO.Directory]::CreateDirectory("$output/release")
 Copy-Item -LiteralPath "$output/$target/release/$name" -Destination "$output/release/$name" -Force

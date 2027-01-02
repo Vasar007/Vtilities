@@ -16,9 +16,9 @@ For the other tools, use PowerShell 7 from a trusted checkout.
 ## Standalone AI CLI
 
 In a successful [CI run](https://github.com/Vasar007/Vtilities/actions/workflows/CI.yml), open Artifacts.
-Download `vtilities-ai-Windows-x64` or `vtilities-ai-Linux-x64`. Extract the archive.
-Compare the executable's SHA-256 with `SHA256SUMS`. On Linux, run `chmod +x vtilities-ai`.
-Copy the executable to a directory on PATH or run it by path. Try `vtilities-ai --help` and `vtilities-ai versions`.
+Download `vtil-ai-Windows-x64` or `vtil-ai-Linux-x64`. Extract the archive.
+Compare the executable's SHA-256 with `SHA256SUMS`. On Linux, run `chmod +x vtil-ai`.
+Copy the executable to a directory on PATH or run it by path. Try `vtil-ai --help` and `vtil-ai versions`.
 Select one installed client with `--tool claude` or `--tool codex`.
 
 Only the machine running the command needs the executable.
@@ -90,7 +90,7 @@ FFmpeg must support the selected encoder. Use `-EnableLogging $true` for file an
 3. For SSH, set `Host` to an alias in your SSH configuration. Set `User` to the expected remote account.
    The default is `agent`. Use a string for the account name. Set up the host key and login before the first run.
 4. For WSL on Windows, use the default distribution and a regular account. On Linux, remove the WSL entry.
-5. Run `vtilities-ai versions --all`. Resolve missing clients and login errors before an update.
+5. Run `vtil-ai versions --all`. Resolve missing clients and login errors before an update.
 
 The file replaces the default list. Keep a Local entry to include this computer.
 The optional `Aliases` array supplies extra names for `--target`.
@@ -98,7 +98,7 @@ Use `--config FILE` to select a different local file. Keep machine details outsi
 
 ## Install a missing client
 
-For a Linux target called Server, run `vtilities-ai install codex --target Server --dry-run` first.
+For a Linux target called Server, run `vtil-ai install codex --target Server --dry-run` first.
 Remove `--dry-run` to proceed. The target needs curl, mktemp and sh to run the official installer over HTTPS.
 The command leaves an existing installation alone. It does not install Claude Code.
 

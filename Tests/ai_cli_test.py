@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = sys.platform == "win32"
-NAME = "vtilities-ai.exe" if WINDOWS else "vtilities-ai"
+NAME = "vtil-ai.exe" if WINDOWS else "vtil-ai"
 BINARY = ROOT / ".local" / "AiCli" / "release" / NAME
 
 

@@ -1,6 +1,6 @@
 BeforeAll {
     & "$PSScriptRoot/../Build-AiCli.ps1"
-    $script:cli = Join-Path $PSScriptRoot '../.local/AiCli/release/vtilities-ai'
+    $script:cli = Join-Path $PSScriptRoot '../.local/AiCli/release/vtil-ai'
     if ($IsWindows) { $script:cli += '.exe' }
     if (!(Test-Path -LiteralPath $cli -PathType Leaf)) { throw "Missing CLI: $cli" }
 
@@ -207,6 +207,14 @@ Describe 'Standalone client commands' {
             $row.version | Should -Be '1.1.0'
             (Get-Content -LiteralPath "$wsl/requests") -join ',' |
                 Should -Be 'connect,codex version,connect,codex version,codex install,connect,codex version'
+        }
+    }
+
+    It 'shows the installed command name in the version and help examples' {
+        Receive-TestCli (Start-TestCli @('--version')) | Should -Match '^vtil-ai '
+        $help = Receive-TestCli (Start-TestCli @('--help'))
+        foreach ($command in 'versions', 'update', 'install') {
+            $help | Should -Match "(?m)^  vtil-ai $command "
         }
     }
 
